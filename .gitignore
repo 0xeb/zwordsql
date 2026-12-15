@@ -1,0 +1,4 @@
+/target/
+/.zword-store/
+/.zword-store-*/
+*.tmp

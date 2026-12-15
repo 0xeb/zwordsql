@@ -1,0 +1,3 @@
+[submodule "external/zword"]
+	path = external/zword
+	url = https://github.com/sai2fast/zword.git
