@@ -94,6 +94,7 @@ pub fn register(
     settings: Arc<RuntimeSettingsCore>,
 ) -> Result<()> {
     let binary_def = cached_table::<MetaRow>("binary")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -221,6 +222,7 @@ pub fn register(
     db.register_and_create_cached_table(&caps)?;
 
     let ut_def = cached_table::<UntrustedTextRow>("untrusted_text")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -324,6 +326,7 @@ pub fn register(
     db.register_and_create_cached_table(&hist_def)?;
 
     let unexp_def = cached_table::<UnexploredRangeRow>("unexplored_ranges")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -386,6 +389,7 @@ pub fn register(
     db.register_and_create_cached_table(&unexp_def)?;
 
     let sw_def = cached_table::<SweepStatusRow>("sweep_results")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {

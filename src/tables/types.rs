@@ -174,9 +174,7 @@ pub fn define_c_decls(
         author: Some("zwordsql".to_owned()),
         expected_revision: None,
     };
-    let res = ctx.with_session(|s| type_tools::define(s, &req, &writer))?;
-    ctx.invalidate_annotations();
-    Ok(res)
+    ctx.write_with_session(|s| type_tools::define(s, &req, &writer))
 }
 
 pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {

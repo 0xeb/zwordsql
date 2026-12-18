@@ -1,109 +1,80 @@
 # ZWORDSQL
 
-**Give any AI agent — or script — live SQL over compiled binaries, with zero external RE tools installed.**
+**Live SQL over compiled binaries for any AI agent or script, with no external reverse-engineering tool installed.**
 
-`zwordsql` (`v0.0.1`) is a pure-Rust SQL interface to the [Zword](https://zword.to/) reverse engineering engine, built on [libxsql-rs](https://github.com/0xeb/libxsql-rs). It embeds Zword and SQLite directly in-process into one standalone executable — exposing **68 virtual tables**, **31 SQL views**, and **20 scalar SQL functions** covering disassembly, CFG/graph analysis, lifted IR, SSA, HIR, typed C pseudocode with byte provenance, cross-caller dataflow, C++/ObjC/Swift/Go/Mach-O metadata, types, binary search, patching, emulation, and SQL binary diffing.
+`zwordsql` is a SQL interface to the pure-Rust [Zword](https://zword.to/) reverse engineering engine, built on [libxsql-rs](https://github.com/0xeb/libxsql-rs). Zword and SQLite run in-process in one standalone executable that exposes **68 virtual tables**, **31 views**, and **20 scalar functions**: disassembly, CFG and graph analysis, lifted IR, SSA, HIR, typed C pseudocode with byte provenance, cross-caller dataflow, C++/ObjC/Swift/Go/Mach-O metadata, types, search, patching, emulation, and binary diffing.
 
-> **Why SQL?** SQL is the universal query language that every AI agent, analyst, and CI pipeline already speaks. One relational `JOIN` / `GROUP BY` / CTE replaces dozens of paginated RPC calls — and the same queries carry across the XSQL family (`idasql`, `bnsql`, `ghidrasql`, `pdbsql`, and `zwordsql`).
+- **No dependencies.** No IDA Pro, Binary Ninja, Ghidra/JVM, or Python. One Rust binary.
+- **Fast.** Opens and indexes `ntdll.dll` in about 0.5 s the first time, about 16 ms after that.
+- **Full decompiler pipeline in SQL.** `instructions`, `ir`, `ssa`, `hir`, `pseudocode`, `func_summaries`, and more, with original addresses and bytes.
+- **Writes are saved immediately.** Renames, comments, bookmarks, types, and patches go straight into Zword's `--store` and survive restarts.
+- **Always current.** Every query asks Zword, so edits made by `zword`, `zword-mcp`, `zword-gui`, or another `zwordsql` on the same `--store` show up on the next query.
 
-- **Zero external dependencies.** No IDA Pro, no Binary Ninja, no Ghidra/JVM, no Python. One self-contained Rust binary.
-- **Sub-second cold startup.** Opens and indexes a large system DLL (`ntdll.dll`) in ~0.5 s cold and ~16 ms warm.
-- **Full 4-stage semantic pipeline.** Query `instructions`, `ir`, `ssa`, `ssa_phis`, `hir`, `hir_calls`, `hir_call_args`, `func_summaries`, `decomp_diagnostics`, and `pseudocode` with original instruction addresses and raw bytes.
-- **Read and write — auto-saved.** Renames (`funcs.name`, `decomp_lvars`), `comments`, `bookmarks`, `types` (`parse_decls()`), and `patches` commit atomically into Zword's revisioned `--store` directory (`annotations_history`) and persist automatically across restarts.
+> **Why SQL?** One `JOIN` / `GROUP BY` / CTE replaces dozens of paginated RPC calls, and the same queries carry across the XSQL family (`idasql`, `bnsql`, `ghidrasql`, `pdbsql`, `zwordsql`).
 
 ---
 
-## How It Works
+## Ways to Run It
 
-`zwordsql` embeds `zword` directly as a Rust library and maps its lazy indexes (`FunctionIndex`, `QuickRefs`, `StringIndex`) and on-demand CFG/IR/SSA/HIR decompiler onto live SQLite virtual tables via `libxsql-rs`.
-
-| Mode | How to start | Best for |
+| Mode | Command | Use it for |
 |---|---|---|
-| **One-shot CLI** | `zwordsql -s target.exe -q "SELECT ..."` | Scripts, pipelines, CI, CSV/TSV/JSON/JSONL dumps |
-| **Interactive REPL** | `zwordsql -s target.exe -i` | Exploratory SQL with `.tables`, `.schema`, `.info`, `.format` |
-| **HTTP Background Server** | `zwordsql -s target.exe --http 8080 --token <tok>` | Warm multi-query sessions for AI agents, `curl`, or `--connect` |
-| **Remote ThinClient** | `zwordsql --connect 127.0.0.1:8080 -q "SELECT ..."` | Querying a warm background server from any terminal |
-| **Skill Workflow** | `/zwordsql:connect` via `zwordsql-skills` | AI-driven reverse engineering in Claude Code, Copilot CLI, or Codex |
+| One-shot | `zwordsql -s target.exe -q "SELECT ..."` | Scripts, pipelines, CI, CSV/TSV/JSON/JSONL output |
+| REPL | `zwordsql -s target.exe -i` | Exploring with `.tables`, `.schema`, `.info`, `.format` |
+| HTTP server | `zwordsql -s target.exe --http 8080 --token <tok>` | Agents, `curl`, and `--connect` against one warm process |
+| Remote client | `zwordsql --connect 127.0.0.1:8080 -q "SELECT ..."` | Querying a running server from any terminal |
+| Skills | `/zwordsql:connect` via [zwordsql-skills](https://github.com/0xeb/zwordsql-skills) | Guided reverse engineering in Claude Code, Copilot CLI, or Codex |
 
-```text
-You / Agent  -->  Natural language or SQL
-                        |
-                /zwordsql skills  (or direct CLI / HTTP /query)
-                        |
-                   ZWORDSQL  (libxsql-rs + bundled SQLite)
-                        |
-                  Zword Engine  (in-process Rust + --store)
+---
+
+## Install
+
+### Prebuilt binaries
+
+Download an archive from [GitHub Releases](https://github.com/0xeb/zwordsql/releases) for Windows (x86_64, ARM64), Linux (x86_64, ARM64), or macOS (Apple Silicon). Check it against `SHA256SUMS.txt`, extract, and put `zwordsql` (`zwordsql.exe` on Windows) on your `PATH`.
+
+### From source
+
+Requires Rust 1.98+ (edition 2024); on Windows, the Visual Studio C++ Build Tools.
+
+```bash
+git clone --recursive https://github.com/0xeb/zwordsql.git
+cd zwordsql
+cargo build --profile dist --locked
+zwordsql --version
 ```
 
 ---
 
 ## Quick Start
 
-### 1. Download Prebuilt Binaries
-
-Download the latest release archive from [GitHub Releases](https://github.com/0xeb/zwordsql/releases):
-
-| Platform | Architecture | Archive |
-|---|---|---|
-| Windows | x86_64 | `zwordsql-v<ver>-windows-x86_64.zip` |
-| Windows | ARM64 (Windows on ARM) | `zwordsql-v<ver>-windows-arm64.zip` |
-| Linux | x86_64 | `zwordsql-v<ver>-linux-x86_64.tar.gz` |
-| Linux | ARM64 | `zwordsql-v<ver>-linux-arm64.tar.gz` |
-| macOS | Apple Silicon (ARM64) | `zwordsql-v<ver>-macos-arm64.tar.gz` |
-
-Verify checksums against `SHA256SUMS.txt` attached to each release, extract the archive, and place `zwordsql` (`zwordsql.exe` on Windows) on your `PATH`.
-
-### 2. Or Build from Source
-
-Requires Rust `1.98+` (edition 2024). On Windows, use Visual Studio C++ Build Tools.
-
-```bash
-git clone --recursive https://github.com/0xeb/zwordsql.git
-cd zwordsql
-cargo build --profile dist --locked
-```
-
-Verify:
-
-```bash
-zwordsql --version
-# zwordsql 0.0.1 (zword engine + libxsql-rs)
-```
-
-### 3. Run Queries
-
 ```bash
 # 10 largest functions
 zwordsql -s C:\Windows\System32\drivers\cng.sys \
   -q "SELECT hex(addr) AS addr, name, size, confidence FROM funcs ORDER BY size DESC LIMIT 10"
 
-# Decompile a function with per-line instruction & byte provenance
+# Pseudocode with per-line instruction addresses and bytes
 zwordsql -s C:\Windows\System32\notepad.exe \
   -q "SELECT line_num, hex(addr) AS insn, bytes, line FROM pseudocode WHERE func_addr = 0x14000ca10 LIMIT 25"
 
-# Interactive REPL
-zwordsql -s target.exe -i
-
-# Diff two builds in SQL
+# Diff two builds
 zwordsql -s app-1.1.exe --diff app-1.0.exe \
   -q "SELECT status, COUNT(*) AS cnt FROM diff_funcs GROUP BY status"
 ```
 
-### 4. Background HTTP Server (Recommended for Agents & Interactive Sessions)
+### Servers
 
 ```bash
-# Start warm server (stays in memory until POST /shutdown)
+# HTTP (stays up until POST /shutdown)
 zwordsql -s target.exe --store ./my-store --http 8080 --token mysecret
 
-# Query with curl (formats: json, jsonl, text, csv, tsv)
-curl -s -H "Authorization: Bearer mysecret" \
-  "http://127.0.0.1:8080/query?format=text" \
-  --data-binary "SELECT hex(func_addr) AS target, func_name, COUNT(*) AS callers FROM callers GROUP BY func_addr ORDER BY callers DESC LIMIT 10"
+# Query over HTTP (formats: json, jsonl, text, csv, tsv)
+curl -s -H "Authorization: Bearer mysecret" "http://127.0.0.1:8080/query?format=text" \
+  --data-binary "SELECT func_name, COUNT(*) AS callers FROM callers GROUP BY func_addr ORDER BY callers DESC LIMIT 10"
 
-# Or query via zwordsql --connect
+# ...or with the built-in client
 zwordsql --connect 127.0.0.1:8080 --token mysecret -q "SELECT COUNT(*) FROM funcs"
 
-# Stop gracefully
+# Stop
 curl -s -X POST -H "Authorization: Bearer mysecret" http://127.0.0.1:8080/shutdown
 ```
 
@@ -112,7 +83,7 @@ curl -s -X POST -H "Authorization: Bearer mysecret" http://127.0.0.1:8080/shutdo
 ## SQL Examples
 
 ```sql
--- Functions > 500 bytes that call BOTH CreateFileW and ReadFile
+-- Functions over 500 bytes that call both CreateFileW and ReadFile
 WITH openers AS (SELECT DISTINCT caller_addr FROM callers WHERE func_name = 'CreateFileW'),
      readers AS (SELECT DISTINCT caller_addr FROM callers WHERE func_name = 'ReadFile')
 SELECT hex(f.addr) AS addr, f.name, f.size
@@ -122,22 +93,22 @@ JOIN readers r ON r.caller_addr = f.addr
 WHERE f.size > 500
 ORDER BY f.size DESC;
 
--- Shortest call path from image entry to an import
+-- Shortest call path from the entry point to an import
 SELECT step, hex(node_addr) AS addr, node_name
 FROM shortest_path sp, entries e, imports i
 WHERE e.ordinal = 0 AND i.name = 'CreateFileW'
   AND sp.from_addr = e.addr AND sp.to_addr = i.addr
 ORDER BY step;
 
--- Inspect IR, SSA, HIR, and function summary for one function (cached once)
-SELECT status, convention, param_count, returns_kind, call_count, if_count, loop_count, unknown_count
+-- One function's summary and IR opcode mix
+SELECT status, convention, param_count, call_count, if_count, loop_count
 FROM func_summaries WHERE func_addr = 0x180009b70;
 
 SELECT op_name, COUNT(*) AS cnt
 FROM ir WHERE func_addr = 0x180009b70
 GROUP BY op_name ORDER BY cnt DESC;
 
--- Recover C structs and commit durable annotations (auto-saved to --store)
+-- Define a struct and annotate (saved to --store immediately)
 SELECT parse_decls('struct PacketHdr { uint32_t magic; uint16_t flags; uint16_t len; };');
 UPDATE funcs SET name = 'parse_packet' WHERE addr = 0x14000ca10;
 INSERT INTO comments(addr, comment, kind) VALUES (0x14000ca10, 'Validates PacketHdr', 'function_comment');
@@ -146,48 +117,48 @@ INSERT INTO bookmarks(addr, description) VALUES (0x14000ca10, 'Packet parser ent
 
 ---
 
-## Persistent Store (`--store`) & Durable Writes
+## The Store (`--store`)
 
-Unlike `idasql` (which requires `-w` or `save_database()` to flush changes into a `.i64`), `zwordsql` uses Zword's **content-addressed `--store <dir>`** (default `.zword-store` in the current directory):
+`zwordsql` keeps everything in Zword's content-addressed store directory (default `.zword-store` in the current directory). There is no separate save step.
 
-- Every write (`UPDATE funcs.name`, `INSERT INTO funcs`, `comments`, `bookmarks`, `decomp_lvars`, `types`/`parse_decls()`, `patches`) commits **immediately and atomically** as a new numbered revision in `annotations/v1/log/` (visible via `SELECT * FROM annotations_history`).
-- Reopening the same binary with the same `--store <dir>` loads warm in ~15–20 ms with all indexes and annotations intact.
-- Because `zwordsql`, `zword`, `zword-mcp`, and `zword-gui` share the exact same store format, they can share annotations over the same `--store`.
-- Export or transfer annotations between stores with `--export-annotations <file>` and `--import-annotations <file> [--replace]`.
+- Every write (`funcs.name`, `INSERT INTO funcs`, `comments`, `bookmarks`, `decomp_lvars`, `parse_decls()`/`types`, `patches`) is committed immediately as a new revision; see `SELECT * FROM annotations_history`.
+- Reopening the same binary with the same store takes about 15–20 ms, with indexes and annotations intact.
+- `zword`, `zword-mcp`, `zword-gui`, and `zwordsql` share the store format and can use the same store at the same time. `zwordsql` asks Zword on every query, so it sees their edits right away.
+- Move annotations between stores with `--export-annotations <file>` and `--import-annotations <file> [--replace]`.
 
 ---
 
-## SQL Surface Overview
+## SQL Surface
 
-### Virtual Tables (68)
+### Tables (68)
 
-| Domain | Tables |
+| Area | Tables |
 |---|---|
-| **Metadata & Provenance** | `binary`, `runtime_settings`, `sql_capabilities`, `untrusted_text`, `annotations_history`, `sweep_results`, `unexplored_ranges` |
-| **Memory** | `segments`, `strings`, `bytes` (`WHERE start_addr = ? AND n = ?`) |
-| **Symbols & Resources** | `names`, `symbols`, `entries`, `exports`, `imports`, `pe_resources`, `comments` (rw), `bookmarks` (rw), `signatures` |
-| **Code, CFG & Graph** | `funcs` (rw + insertable), `blocks`, `cfg_edges`, `dominators`, `post_dominators`, `loops`, `disasm_loops`, `scc`, `disasm_calls`, `switch_tables`, `instructions`, `instruction_operands`, `xrefs`, `data_refs`, `call_graph`, `shortest_path` |
-| **4-Stage Semantic Pipeline** | `ir`, `ssa`, `ssa_phis`, `hir`, `hir_calls`, `hir_call_args`, `pseudocode`, `decomp_lvars` (rw), `decomp_diagnostics`, `func_summaries` |
-| **Types & Patching** | `types` (rw), `types_members`, `types_enum_values`, `types_func_args`, `applied_types`, `patches` (rw) |
-| **Search** | `byte_search`, `insn_search`, `const_search`, `grep` |
-| **Dataflow & OO Metadata** | `caller_args`, `value_origin`, `value_uses`, `cpp_classes`, `cpp_bases`, `cpp_vtables`, `cpp_vtable_slots`, `objc_classes`, `objc_methods`, `swift_types`, `go_funcs`, `macho_fixups`, `diff_funcs` |
+| Metadata | `binary`, `runtime_settings`, `sql_capabilities`, `untrusted_text`, `annotations_history`, `sweep_results`, `unexplored_ranges` |
+| Memory | `segments`, `strings`, `bytes` (`WHERE start_addr = ? AND n = ?`) |
+| Symbols & resources | `names`, `symbols`, `entries`, `exports`, `imports`, `pe_resources`, `comments` (rw), `bookmarks` (rw), `signatures` |
+| Code, CFG & graph | `funcs` (rw, insertable), `blocks`, `cfg_edges`, `dominators`, `post_dominators`, `loops`, `disasm_loops`, `scc`, `disasm_calls`, `switch_tables`, `instructions`, `instruction_operands`, `xrefs`, `data_refs`, `call_graph`, `shortest_path` |
+| Decompiler | `ir`, `ssa`, `ssa_phis`, `hir`, `hir_calls`, `hir_call_args`, `pseudocode`, `decomp_lvars` (rw), `decomp_diagnostics`, `func_summaries` |
+| Types & patching | `types` (rw), `types_members`, `types_enum_values`, `types_func_args`, `applied_types`, `patches` (rw) |
+| Search | `byte_search`, `insn_search`, `const_search`, `grep` |
+| Dataflow, OO & diff | `caller_args`, `value_origin`, `value_uses`, `cpp_classes`, `cpp_bases`, `cpp_vtables`, `cpp_vtable_slots`, `objc_classes`, `objc_methods`, `swift_types`, `go_funcs`, `macho_fixups`, `diff_funcs` |
 
-### SQL Views (31)
+### Views (31)
 
-- **Core (4):** `callers`, `callees`, `string_refs`, `entities`
-- **Disasm/CFG (4):** `disasm_v_call_chains`, `disasm_v_calls_in_loops`, `disasm_v_funcs_with_loops`, `disasm_v_leaf_funcs`
-- **HIR Structural (13):** `hir_v_calls`, `hir_v_indirect_calls`, `hir_v_loops`, `hir_v_ifs`, `hir_v_comparisons`, `hir_v_assignments`, `hir_v_derefs`, `hir_v_returns`, `hir_v_signed_ops`, `hir_v_calls_in_ifs`, `hir_v_calls_in_loops`, `hir_v_call_chains`, `hir_v_leaf_funcs`
-- **Types (6):** `types_v_structs`, `types_v_unions`, `types_v_enums`, `types_v_typedefs`, `types_v_funcs`, `types_v_inheritance`
-- **Analytical (4):** `v_crypto_suspects`, `v_cpp_hierarchy`, `v_unexplored_code`, `v_partial_decomp`
+- **Core:** `callers`, `callees`, `string_refs`, `entities`
+- **Disassembly:** `disasm_v_call_chains`, `disasm_v_calls_in_loops`, `disasm_v_funcs_with_loops`, `disasm_v_leaf_funcs`
+- **HIR:** `hir_v_calls`, `hir_v_indirect_calls`, `hir_v_loops`, `hir_v_ifs`, `hir_v_comparisons`, `hir_v_assignments`, `hir_v_derefs`, `hir_v_returns`, `hir_v_signed_ops`, `hir_v_calls_in_ifs`, `hir_v_calls_in_loops`, `hir_v_call_chains`, `hir_v_leaf_funcs`
+- **Types:** `types_v_structs`, `types_v_unions`, `types_v_enums`, `types_v_typedefs`, `types_v_funcs`, `types_v_inheritance`
+- **Analysis:** `v_crypto_suspects`, `v_cpp_hierarchy`, `v_unexplored_code`, `v_partial_decomp`
 
-### Scalar SQL Functions (20)
+### Scalar functions (20)
 
-`hex(a)`, `name_at(a)`, `func_at(a)`, `func_start(a)`, `func_contains(fa, a)`, `disasm(a)`, `disasm_range(a, n)`, `disasm_func(fa)`, `decompile(a)`, `xrefs_to(a)`, `xrefs_from(fa)`, `gen_cfg_dot(fa)`, `resolve_data(a)`, `parse_decls(c)`, `apply_signatures()`, `assemble(asm, a)`, `emulate(a, opts_json)`, `text_risk(text)`, `export_annotations()`, `sweep(max_candidates)`.
+`hex(a)`, `name_at(a)`, `func_at(a)`, `func_start(a)`, `func_contains(fa, a)`, `disasm(a)`, `disasm_range(a, n)`, `disasm_func(fa)`, `decompile(a)`, `xrefs_to(a)`, `xrefs_from(fa)`, `gen_cfg_dot(fa)`, `resolve_data(a)`, `parse_decls(c)`, `apply_signatures()`, `assemble(asm, a)`, `emulate(a, opts_json)`, `text_risk(text)`, `export_annotations()`, `sweep(max_candidates)`
 
 ---
 
 <details>
-<summary>CLI Reference</summary>
+<summary>CLI reference</summary>
 
 ```text
 Usage:
@@ -207,7 +178,7 @@ Options:
   --format <fmt>               Output format: table (default), csv, tsv, json, jsonl
   --http [port]                Start HTTP REST server (default port: 8080)
   --bind <addr>                HTTP bind address (default: 127.0.0.1)
-  --token <token>              Auth token for HTTP server / client
+  --token <token>              Bearer auth token for the HTTP server / client
   --export <file>              Export tables to a SQL file
   --export-tables=LIST         Comma-separated table list for --export
   --export-annotations <file>  Export zword annotations as JSON
@@ -224,11 +195,8 @@ Options:
 
 ---
 
-## Companion Skills (`zwordsql-skills`)
-
-Pair `zwordsql` with [zwordsql-skills](https://github.com/0xeb/zwordsql-skills) — a 15-skill plugin pack for Claude Code, GitHub Copilot CLI, and Codex (`connect`, `disassembly`, `data`, `grep`, `xrefs`, `decompiler`, `dataflow`, `oo-metadata`, `annotations`, `types`, `patching`, `bindiff`, `functions`, `analysis`, `re-source`).
-
 ## Links
 
-- [Zword](https://zword.to/) (`github.com/sai2fast/zword`, Apache-2.0) — embedded Rust RE engine
-- [libxsql-rs](https://github.com/0xeb/libxsql-rs) — Rust SQLite virtual table & thinclient framework
+- [zwordsql-skills](https://github.com/0xeb/zwordsql-skills): 15 skills for Claude Code, GitHub Copilot CLI, and Codex (`connect`, `disassembly`, `data`, `grep`, `xrefs`, `decompiler`, `dataflow`, `oo-metadata`, `annotations`, `types`, `patching`, `bindiff`, `functions`, `analysis`, `re-source`)
+- [Zword](https://zword.to/) (`github.com/sai2fast/zword`, Apache-2.0): the embedded engine
+- [libxsql-rs](https://github.com/0xeb/libxsql-rs): Rust SQLite virtual-table and thinclient framework

@@ -21,15 +21,15 @@ struct ByteRow {
 }
 
 pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
-    let segments: Rc<Vec<Segment>> = Rc::new(ctx.image.info.segments.clone());
     let seg_def = cached_table::<Segment>("segments")
+        .no_shared_cache()
         .estimate_rows({
-            let s = Rc::clone(&segments);
-            move || s.len()
+            let c = Rc::clone(&ctx);
+            move || c.image.info.segments.len()
         })
         .cache_builder({
-            let s = Rc::clone(&segments);
-            move |cache| cache.extend(s.iter().cloned())
+            let c = Rc::clone(&ctx);
+            move |cache| cache.extend(c.image.info.segments.iter().cloned())
         })
         .rowid(|r| r.address as i64)
         .column_text("name", |r| r.name.clone().unwrap_or_default())
@@ -57,6 +57,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&seg_def)?;
 
     let strings_def = cached_table::<StringRow>("strings")
+        .no_shared_cache()
         .estimate_rows({
             let c = Rc::clone(&ctx);
             move || c.ensure_strings().map_or(2000, |r| r.len())

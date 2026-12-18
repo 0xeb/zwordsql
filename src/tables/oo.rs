@@ -115,6 +115,7 @@ fn load_macho_meta(
 
 pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     let cls_def = cached_table::<CppClassRow>("cpp_classes")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -151,6 +152,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&cls_def)?;
 
     let bases_def = cached_table::<CppBaseRow>("cpp_bases")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -183,6 +185,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&bases_def)?;
 
     let vt_def = cached_table::<CppVtableRow>("cpp_vtables")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -214,6 +217,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&vt_def)?;
 
     let vts_def = cached_table::<CppVtableSlotRow>("cpp_vtable_slots")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -255,6 +259,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&vts_def)?;
 
     let objc_cls_def = cached_table::<ObjcClassRow>("objc_classes")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -285,6 +290,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&objc_cls_def)?;
 
     let objc_meth_def = cached_table::<ObjcMethodRow>("objc_methods")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -327,6 +333,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&objc_meth_def)?;
 
     let swift_def = cached_table::<SwiftTypeRow>("swift_types")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -361,6 +368,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&swift_def)?;
 
     let go_def = cached_table::<GoFuncRow>("go_funcs")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -390,6 +398,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&go_def)?;
 
     let fx_def = cached_table::<MachoFixupRow>("macho_fixups")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {

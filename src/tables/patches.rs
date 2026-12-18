@@ -144,7 +144,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                     by: zword::annotations::Source::User,
                     author: Some("zwordsql".to_owned()),
                 };
-                match c.with_session(|s| patch::edit(s, &req)) {
+                match c.write_with_session(|s| patch::edit(s, &req)) {
                     Ok(v) => {
                         if v.get("status").and_then(|s| s.as_str()) == Some("refused") {
                             let msg = v
@@ -154,7 +154,6 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                             set_vtab_error(msg);
                             false
                         } else {
-                            c.invalidate_annotations();
                             true
                         }
                     }
@@ -179,11 +178,8 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                     by: zword::annotations::Source::User,
                     author: Some("zwordsql".to_owned()),
                 };
-                match c.with_session(|s| patch::edit(s, &req)) {
-                    Ok(_) => {
-                        c.invalidate_annotations();
-                        true
-                    }
+                match c.write_with_session(|s| patch::edit(s, &req)) {
+                    Ok(_) => true,
                     Err(e) => {
                         set_vtab_error(e.to_string());
                         false

@@ -106,7 +106,7 @@ Options:\n\
   --format <fmt>               Output format: table (default), csv, tsv, json, jsonl\n\
   --http [port]                Start HTTP REST server (default port: 8080)\n\
   --bind <addr>                HTTP bind address (default: 127.0.0.1)\n\
-  --token <token>              Auth token for HTTP server / client\n\
+  --token <token>              Bearer auth token for the HTTP server / client\n\
   --export <file>              Export tables to a SQL file\n\
   --export-tables=LIST         Comma-separated table list for --export\n\
   --export-annotations <file>  Export zword annotations as JSON\n\

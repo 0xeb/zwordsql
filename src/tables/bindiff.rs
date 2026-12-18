@@ -33,6 +33,7 @@ fn parse_hex_opt(v: Option<&serde_json::Value>) -> i64 {
 
 pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     let def = cached_table::<DiffFuncRow>("diff_funcs")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {

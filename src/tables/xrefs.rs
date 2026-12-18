@@ -89,6 +89,7 @@ fn to_xref_row(idx: &zword::function_index::FunctionIndex, row: zword::quick_ref
 
 pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     let xrefs_def = cached_table::<XrefRow>("xrefs")
+        .no_shared_cache()
         .estimate_rows({
             let c = Rc::clone(&ctx);
             move || c.ensure_quick_refs().map_or(4000, |q| q.len())
@@ -164,6 +165,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&xrefs_def)?;
 
     let drefs_def = cached_table::<DataRefRow>("data_refs")
+        .no_shared_cache()
         .estimate_rows({
             let c = Rc::clone(&ctx);
             move || c.ensure_quick_refs().map_or(1000, |q| q.len() / 4)

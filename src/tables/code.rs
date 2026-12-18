@@ -360,12 +360,10 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                     author: Some("zwordsql".to_owned()),
                     expected_revision: None,
                 };
-                match c.with_session(|s| function_definitions::define(s, &[req], false, &writer)) {
-                    Ok(_) => {
-                        c.invalidate_annotations();
-                        c.invalidate_fn_index();
-                        true
-                    }
+                match c
+                    .write_with_session(|s| function_definitions::define(s, &[req], false, &writer))
+                {
+                    Ok(_) => true,
                     Err(e) => {
                         set_vtab_error(e.to_string());
                         false

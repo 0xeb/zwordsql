@@ -5,7 +5,6 @@
 // See LICENSE.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,7 +16,7 @@ use zword::annotations::{self, AnnotationSet, Edit, Source as AnnotSource, Write
 use zword::classes::{self, ClassModel};
 use zword::decompile::callees::{self, CalleeNames};
 use zword::decompile::pipeline::{self, Context as PipelineContext, Output as PipelineOutput};
-use zword::function_index::{self, Containing, FunctionIndex, Stored as FnStored};
+use zword::function_index::{Containing, FunctionIndex};
 use zword::image::Image;
 use zword::lookup::{self, OpenedImage};
 use zword::native_view::ImageSource;
@@ -26,6 +25,13 @@ use zword::quick_refs::{self, BuildOutcome, QuickRefs, Stored as RefStored};
 use zword::ssa::{self, FunctionSsa};
 use zword::store;
 use zword::strings::{self, LoadedIndex as LoadedStrings, StringBuild, StringQuery, StringRow};
+
+#[derive(Default)]
+struct RequestScope {
+    active: bool,
+    annotations: Option<Arc<AnnotationSet>>,
+    functions: Option<Arc<FunctionIndex>>,
+}
 
 pub struct ZwordContext {
     pub input_path: PathBuf,
@@ -36,16 +42,8 @@ pub struct ZwordContext {
     pub image: Image,
     pub open_ms: u128,
     pub diff_old: Option<Rc<ZwordContext>>,
-    index_cache: IndexCache,
-    fn_index: RefCell<Option<Arc<FunctionIndex>>>,
-    quick_refs: RefCell<Option<Arc<QuickRefs>>>,
-    strings_rows: RefCell<Option<Rc<Vec<StringRow>>>>,
-    annotations_cache: RefCell<Option<Arc<AnnotationSet>>>,
-    callee_names: RefCell<Option<Arc<CalleeNames>>>,
-    class_model: RefCell<Option<Arc<ClassModel>>>,
-    graph_cache: RefCell<HashMap<u64, Rc<FunctionGraph>>>,
-    pipeline_cache: RefCell<HashMap<u64, Rc<PipelineOutput>>>,
-    ssa_cache: RefCell<HashMap<u64, Rc<FunctionSsa>>>,
+    engine: IndexCache,
+    request: RefCell<RequestScope>,
 }
 
 impl ZwordContext {
@@ -76,17 +74,32 @@ impl ZwordContext {
             image,
             open_ms: t0.elapsed().as_millis(),
             diff_old: None,
-            index_cache: IndexCache::default(),
-            fn_index: RefCell::new(None),
-            quick_refs: RefCell::new(None),
-            strings_rows: RefCell::new(None),
-            annotations_cache: RefCell::new(None),
-            callee_names: RefCell::new(None),
-            class_model: RefCell::new(None),
-            graph_cache: RefCell::new(HashMap::new()),
-            pipeline_cache: RefCell::new(HashMap::new()),
-            ssa_cache: RefCell::new(HashMap::new()),
+            engine: IndexCache::default(),
+            request: RefCell::new(RequestScope::default()),
         })
+    }
+
+    pub fn begin_request(&self) {
+        *self.request.borrow_mut() = RequestScope {
+            active: true,
+            ..RequestScope::default()
+        };
+        if let Some(old) = &self.diff_old {
+            old.begin_request();
+        }
+    }
+
+    pub fn end_request(&self) {
+        *self.request.borrow_mut() = RequestScope::default();
+        if let Some(old) = &self.diff_old {
+            old.end_request();
+        }
+    }
+
+    pub fn after_write(&self) {
+        let mut scope = self.request.borrow_mut();
+        scope.annotations = None;
+        scope.functions = None;
     }
 
     pub fn with_diff_old(mut self, old: Rc<ZwordContext>) -> Self {
@@ -103,9 +116,15 @@ impl ZwordContext {
             Ok((snapshot.clone(), OpenedImage::Image(Box::new(img))))
         };
         let mut session = Session::new(store_root, &self.binary_id, &open);
-        session.cache = Some(&self.index_cache);
+        session.cache = Some(&self.engine);
         session.budget = Budget::unbounded();
         f(&session)
+    }
+
+    pub fn write_with_session<T>(&self, f: impl FnOnce(&Session<'_>) -> Result<T>) -> Result<T> {
+        let written = self.with_session(f);
+        self.after_write();
+        written
     }
 
     pub fn with_diff_sessions<T>(
@@ -119,59 +138,44 @@ impl ZwordContext {
     }
 
     pub fn ensure_fn_index(&self) -> Result<Arc<FunctionIndex>> {
-        if let Some(idx) = self.fn_index.borrow().as_ref() {
-            return Ok(Arc::clone(idx));
+        if let Some(index) = &self.request.borrow().functions {
+            return Ok(Arc::clone(index));
         }
-        let idx = match function_index::load(&self.store_root, &self.binary_id)? {
-            FnStored::Ready(idx) => Arc::new(idx),
-            _ => Arc::new(function_index::build(
-                &self.store_root,
-                &self.binary_id,
-                &self.snapshot,
-                &self.image,
-            )?),
-        };
-        *self.fn_index.borrow_mut() = Some(Arc::clone(&idx));
-        Ok(idx)
-    }
-
-    pub fn invalidate_fn_index(&self) {
-        *self.fn_index.borrow_mut() = None;
-        *self.quick_refs.borrow_mut() = None;
-        *self.callee_names.borrow_mut() = None;
-        *self.class_model.borrow_mut() = None;
+        let index = self.with_session(|session| match session.function_index()? {
+            Ok(index) => Ok(index),
+            Err(answer) => bail!("function index unavailable: {answer}"),
+        })?;
+        let mut scope = self.request.borrow_mut();
+        if scope.active {
+            scope.functions = Some(Arc::clone(&index));
+        }
+        Ok(index)
     }
 
     pub fn ensure_quick_refs(&self) -> Result<Arc<QuickRefs>> {
-        if let Some(qr) = self.quick_refs.borrow().as_ref() {
-            return Ok(Arc::clone(qr));
-        }
         let fn_idx = self.ensure_fn_index()?;
-        let qr = match quick_refs::load(&self.store_root, &self.binary_id, fn_idx.index_id())? {
-            RefStored::Ready(qr) => Arc::new(qr),
-            _ => match quick_refs::build(
-                &self.store_root,
-                &self.binary_id,
-                &self.snapshot,
-                &self.image,
-                &fn_idx,
-                None,
-                &|_| {},
-            )? {
-                BuildOutcome::Ready(qr) => Arc::new(qr),
-                BuildOutcome::Preparing { .. } => {
-                    bail!("quick_refs build returned Preparing unexpectedly")
-                }
+        Ok(Arc::new(
+            match quick_refs::load(&self.store_root, &self.binary_id, fn_idx.index_id())? {
+                RefStored::Ready(qr) => qr,
+                _ => match quick_refs::build(
+                    &self.store_root,
+                    &self.binary_id,
+                    &self.snapshot,
+                    &self.image,
+                    &fn_idx,
+                    None,
+                    &|_| {},
+                )? {
+                    BuildOutcome::Ready(qr) => qr,
+                    BuildOutcome::Preparing { .. } => {
+                        bail!("quick_refs build returned Preparing unexpectedly")
+                    }
+                },
             },
-        };
-        *self.quick_refs.borrow_mut() = Some(Arc::clone(&qr));
-        Ok(qr)
+        ))
     }
 
     pub fn ensure_strings(&self) -> Result<Rc<Vec<StringRow>>> {
-        if let Some(rows) = self.strings_rows.borrow().as_ref() {
-            return Ok(Rc::clone(rows));
-        }
         let index_id = match strings::find_index(&self.store_root, &self.binary_id)? {
             Some(idx) => idx.index_id,
             None => match strings::build_with_snapshot(
@@ -196,24 +200,19 @@ impl ZwordContext {
                 None => break,
             }
         }
-        let rc = Rc::new(all);
-        *self.strings_rows.borrow_mut() = Some(Rc::clone(&rc));
-        Ok(rc)
+        Ok(Rc::new(all))
     }
 
     pub fn load_annotations(&self) -> Option<Arc<AnnotationSet>> {
-        if let Some(cached) = self.annotations_cache.borrow().as_ref() {
-            return Some(Arc::clone(cached));
+        if let Some(set) = &self.request.borrow().annotations {
+            return Some(Arc::clone(set));
         }
-        let loaded = annotations::load(&self.store_root, &self.binary_id).ok()?;
-        *self.annotations_cache.borrow_mut() = Some(Arc::clone(&loaded));
-        Some(loaded)
-    }
-
-    pub fn invalidate_annotations(&self) {
-        *self.annotations_cache.borrow_mut() = None;
-        *self.callee_names.borrow_mut() = None;
-        self.pipeline_cache.borrow_mut().clear();
+        let set = annotations::load(&self.store_root, &self.binary_id).ok()?;
+        let mut scope = self.request.borrow_mut();
+        if scope.active {
+            scope.annotations = Some(Arc::clone(&set));
+        }
+        Some(set)
     }
 
     pub fn apply_annotation(&self, edits: &[Edit]) -> Result<()> {
@@ -222,30 +221,26 @@ impl ZwordContext {
             author: Some("zwordsql"),
             expected_revision: None,
         };
-        annotations::apply(&self.store_root, &self.binary_id, edits, &opts)?;
-        self.invalidate_annotations();
+        let applied = annotations::apply(&self.store_root, &self.binary_id, edits, &opts);
+        self.after_write();
+        applied?;
         Ok(())
     }
 
     pub fn ensure_callee_names(&self) -> Arc<CalleeNames> {
-        if let Some(cn) = self.callee_names.borrow().as_ref() {
-            return Arc::clone(cn);
-        }
         let _ = self.ensure_fn_index();
-        let cn = callees::for_binary(&self.store_root, &self.binary_id, Some(&self.image));
-        *self.callee_names.borrow_mut() = Some(Arc::clone(&cn));
-        cn
+        callees::for_binary(&self.store_root, &self.binary_id, Some(&self.image))
     }
 
     pub fn ensure_class_model(&self) -> Result<Arc<ClassModel>> {
-        if let Some(m) = self.class_model.borrow().as_ref() {
-            return Ok(Arc::clone(m));
-        }
         let idx = self.ensure_fn_index()?;
         let qr = self.ensure_quick_refs().ok();
-        let m = classes::model_for(&self.binary_id, &self.image, &idx, qr.as_deref());
-        *self.class_model.borrow_mut() = Some(Arc::clone(&m));
-        Ok(m)
+        Ok(classes::model_for(
+            &self.binary_id,
+            &self.image,
+            &idx,
+            qr.as_deref(),
+        ))
     }
 
     pub fn display_func_name(
@@ -298,53 +293,30 @@ impl ZwordContext {
     }
 
     pub fn analyze_func(&self, entry: u64) -> Result<Rc<FunctionGraph>> {
-        if let Some(g) = self.graph_cache.borrow().get(&entry) {
-            return Ok(Rc::clone(g));
-        }
         let limits = Limits {
             max_instructions: 65_536,
             max_blocks: 4_096,
         };
-        let graph = Rc::new(analysis::analyze_function(&self.image, entry, limits)?);
-        let mut cache = self.graph_cache.borrow_mut();
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(entry, Rc::clone(&graph));
-        Ok(graph)
+        Ok(Rc::new(analysis::analyze_function(
+            &self.image,
+            entry,
+            limits,
+        )?))
     }
 
     pub fn pipeline_func(&self, entry: u64) -> Result<Rc<PipelineOutput>> {
-        if let Some(out) = self.pipeline_cache.borrow().get(&entry) {
-            return Ok(Rc::clone(out));
-        }
         let graph = self.analyze_func(entry)?;
         let callees = self.ensure_callee_names();
-        let out = Rc::new(pipeline::run_with(
+        Ok(Rc::new(pipeline::run_with(
             &graph,
             &PipelineContext::current(),
             callees.as_ref(),
-        ));
-        let mut cache = self.pipeline_cache.borrow_mut();
-        if cache.len() >= 64 {
-            cache.clear();
-        }
-        cache.insert(entry, Rc::clone(&out));
-        Ok(out)
+        )))
     }
 
     pub fn ssa_func(&self, entry: u64) -> Result<Rc<FunctionSsa>> {
-        if let Some(s) = self.ssa_cache.borrow().get(&entry) {
-            return Ok(Rc::clone(s));
-        }
         let out = self.pipeline_func(entry)?;
-        let built = Rc::new(ssa::build_ssa(&out.ir));
-        let mut cache = self.ssa_cache.borrow_mut();
-        if cache.len() >= 64 {
-            cache.clear();
-        }
-        cache.insert(entry, Rc::clone(&built));
-        Ok(built)
+        Ok(Rc::new(ssa::build_ssa(&out.ir)))
     }
 
     pub fn decompile_func(&self, entry: u64) -> Result<serde_json::Value> {

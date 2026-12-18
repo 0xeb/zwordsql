@@ -232,6 +232,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&names_def)?;
 
     let syms_def = cached_table::<RawSymbolRow>("symbols")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -286,6 +287,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&syms_def)?;
 
     let entries_def = cached_table::<EntryRow>("entries")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -327,6 +329,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&entries_def)?;
 
     let exports_def = cached_table::<ExportRow>("exports")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -397,6 +400,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&exports_def)?;
 
     let imports_def = cached_table::<ImportRow>("imports")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -459,6 +463,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_and_create_cached_table(&imports_def)?;
 
     let res_def = cached_table::<PeResourceRow>("pe_resources")
+        .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
@@ -563,6 +568,14 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 } else {
                     annotations::ADDRESS_COMMENT.to_owned()
                 };
+                if kind != annotations::ADDRESS_COMMENT && kind != annotations::FUNCTION_COMMENT {
+                    set_vtab_error(format!(
+                        "comments.kind must be '{}' or '{}', not '{kind}'",
+                        annotations::ADDRESS_COMMENT,
+                        annotations::FUNCTION_COMMENT
+                    ));
+                    return false;
+                }
                 let edit = Edit::set(
                     &kind,
                     annotations::address_key(addr),

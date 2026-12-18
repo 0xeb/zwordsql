@@ -212,7 +212,6 @@ fn main() -> Result<()> {
             true,
             &writer,
         )?;
-        engine.context().invalidate_annotations();
         if !opts.quiet {
             eprintln!("Imported annotations: {res}");
         }

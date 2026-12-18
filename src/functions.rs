@@ -380,9 +380,10 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                     author: Some("zwordsql".to_owned()),
                     expected_revision: None,
                 };
-                match c.with_session(|s| type_tools::apply(s, &req, &writer, TypeBudgets::cli())) {
+                match c
+                    .write_with_session(|s| type_tools::apply(s, &req, &writer, TypeBudgets::cli()))
+                {
                     Ok(v) => {
-                        c.invalidate_annotations();
                         fctx.invalidate_cached_tables();
                         fctx.result_text(v.to_string());
                     }
@@ -396,9 +397,8 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
         let c = Rc::clone(&ctx);
         move |fctx, _args| {
             let opts = ApplyOptions::default();
-            match c.with_session(|s| libsig::apply(s, &opts)) {
+            match c.write_with_session(|s| libsig::apply(s, &opts)) {
                 Ok(v) => {
-                    c.invalidate_annotations();
                     fctx.invalidate_cached_tables();
                     fctx.result_text(v.to_string());
                 }

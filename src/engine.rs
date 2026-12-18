@@ -105,10 +105,27 @@ impl QueryEngine {
             let snap = self.settings.snapshot();
             options.timeout_ms = snap.query_timeout_ms.max(0) as u64;
         }
+        let _request = Request::begin(&self.ctx);
         Ok(run_database_script(&mut self.db, sql, options))
     }
 
     pub fn export_sql(&mut self, tables: &[String], output_path: &Path) -> libxsql::Result<()> {
+        let _request = Request::begin(&self.ctx);
         libxsql::export_tables(&mut self.db, tables, output_path)
+    }
+}
+
+struct Request<'a>(&'a ZwordContext);
+
+impl<'a> Request<'a> {
+    fn begin(ctx: &'a ZwordContext) -> Self {
+        ctx.begin_request();
+        Self(ctx)
+    }
+}
+
+impl Drop for Request<'_> {
+    fn drop(&mut self) {
+        self.0.end_request();
     }
 }
