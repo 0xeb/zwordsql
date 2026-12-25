@@ -8,28 +8,30 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use anyhow::Result;
-use libxsql::{Database, FunctionFlags};
+use libxsql::{Database, FunctionContext, FunctionFlags, ValueType};
 use zword::annotations::{self, tools as annot_tools};
-use zword::discovery::DiscoveryLimits;
 use zword::instruction_window;
 use zword::libsig::{self, ApplyOptions};
-use zword::onecall::{self, Detail, Subject, emulate as onecall_emulate};
+use zword::onecall::{self, Subject};
 use zword::patch::tools as patch_tools;
 use zword::quick_refs::ReferenceSource;
-use zword::sweep;
 use zword::types::tools::{self as type_tools, Apply as TypeApply, Budgets as TypeBudgets};
 
-use crate::context::ZwordContext;
+use crate::context::{NothingAt, ZwordContext, zword_refusal};
 use crate::tables::metadata::score_text_risk;
 use crate::tables::types::define_c_decls;
 use crate::tables::xrefs::ref_kind_str;
 
 pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_function("hex", 1, FunctionFlags::DETERMINISTIC, |fctx, args| {
-        if args[0].is_null() {
-            fctx.result_null();
-        } else {
-            fctx.result_text(format!("0x{:x}", args[0].as_i64() as u64));
+        let upper = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02X}")).collect::<String>();
+        match args[0].value_type() {
+            ValueType::Null => fctx.result_null(),
+            ValueType::Integer => fctx.result_text(format!("0x{:x}", args[0].as_i64() as u64)),
+            ValueType::Blob => fctx.result_text(upper(args[0].as_blob())),
+            ValueType::Float | ValueType::Text | ValueType::Other(_) => {
+                fctx.result_text(upper(args[0].as_text_bytes()))
+            }
         }
     })?;
 
@@ -119,10 +121,15 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 return;
             }
             let addr = args[0].as_i64() as u64;
-            let count = args[1]
-                .as_i32()
-                .clamp(1, instruction_window::MAX_INSTRUCTION_COUNT as i32)
-                as usize;
+            let max = instruction_window::MAX_INSTRUCTION_COUNT as i64;
+            let count = args[1].as_i64();
+            if !(1..=max).contains(&count) {
+                fctx.result_error(format!(
+                    "disasm_range: count is 1 to {max} instructions, not {count}"
+                ));
+                return;
+            }
+            let count = count as usize;
             match instruction_window::instructions_at(&c.image, addr, count) {
                 Ok(win) => {
                     let mut out = String::new();
@@ -155,6 +162,7 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                     }
                     fctx.result_text(out.trim_end());
                 }
+                Err(e) if e.is::<NothingAt>() => fctx.result_null(),
                 Err(e) => fctx.result_error(e.to_string()),
             }
         }
@@ -168,25 +176,17 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 return;
             }
             let addr = args[0].as_i64() as u64;
-            match c.decompile_func(addr) {
-                Ok(val) => {
-                    if let Some(lines) = val.get("lines").and_then(|v| v.as_array()) {
-                        let joined = lines
-                            .iter()
-                            .filter_map(|l| {
-                                l.get("annotated_text")
-                                    .or_else(|| l.get("text"))
-                                    .and_then(|t| t.as_str())
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        fctx.result_text(joined);
-                    } else if let Some(text) = val.get("pseudocode").and_then(|v| v.as_str()) {
-                        fctx.result_text(text);
-                    } else {
-                        fctx.result_text(val.to_string());
-                    }
+            match c.pseudocode_lines(addr) {
+                Ok(Ok(lines)) => {
+                    let joined = lines
+                        .iter()
+                        .map(|l| l.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    fctx.result_text(joined);
                 }
+                Ok(Err(answer)) => fctx.result_text(answer.to_string()),
+                Err(e) if e.is::<NothingAt>() => fctx.result_null(),
                 Err(e) => fctx.result_error(e.to_string()),
             }
         }
@@ -200,11 +200,11 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 return;
             }
             let target = args[0].as_i64() as u64;
-            let (Ok(idx), Ok(qr)) = (c.ensure_fn_index(), c.ensure_quick_refs()) else {
-                fctx.result_text("[]");
-                return;
+            let (idx, qr) = match (c.ensure_fn_index(), c.ensure_quick_refs()) {
+                (Ok(idx), Ok(qr)) => (idx, qr),
+                (Err(e), _) | (_, Err(e)) => return fctx.result_error(e.to_string()),
             };
-            let (_, rows) = qr.references_to(target, target.saturating_add(1), 0, 256);
+            let (_, rows) = qr.references_to(target, target.saturating_add(1), 0, usize::MAX);
             let items: Vec<serde_json::Value> = rows
                 .into_iter()
                 .map(|r| {
@@ -231,9 +231,9 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 return;
             }
             let addr = args[0].as_i64() as u64;
-            let (Ok(idx), Ok(qr)) = (c.ensure_fn_index(), c.ensure_quick_refs()) else {
-                fctx.result_text("[]");
-                return;
+            let (idx, qr) = match (c.ensure_fn_index(), c.ensure_quick_refs()) {
+                (Ok(idx), Ok(qr)) => (idx, qr),
+                (Err(e), _) | (_, Err(e)) => return fctx.result_error(e.to_string()),
             };
             let Some(func) = idx.at_entry(addr) else {
                 fctx.result_text("[]");
@@ -242,7 +242,6 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             let rows = qr.references_from(func.ordinal as u32);
             let items: Vec<serde_json::Value> = rows
                 .into_iter()
-                .take(256)
                 .map(|r| {
                     let (kind, is_code) = ref_kind_str(r.kind);
                     serde_json::json!({
@@ -267,7 +266,13 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             let func_addr = args[0].as_i64() as u64;
             match c.analyze_func(func_addr) {
                 Ok(g) => {
-                    let mut dot = format!("digraph \"sub_{func_addr:x}\" {{\n  node [shape=box, fontname=\"monospace\"];\n");
+                    let name = c
+                        .name_at(func_addr)
+                        .unwrap_or_else(|| format!("sub_{func_addr:x}"))
+                        .replace('"', "\\\"");
+                    let mut dot = format!(
+                        "digraph \"{name}\" {{\n  node [shape=box, fontname=\"monospace\"];\n"
+                    );
                     for b in &g.blocks {
                         let first = b
                             .instructions
@@ -289,6 +294,7 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                     dot.push('}');
                     fctx.result_text(dot);
                 }
+                Err(e) if e.is::<NothingAt>() => fctx.result_null(),
                 Err(e) => fctx.result_error(e.to_string()),
             }
         }
@@ -302,10 +308,10 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 return;
             }
             let addr = args[0].as_i64() as u64;
-            match c.with_session(|s| onecall::resolve_data(s, &Subject::Address(addr))) {
-                Ok(v) => fctx.result_text(v.to_string()),
-                Err(e) => fctx.result_error(e.to_string()),
-            }
+            answer_result(
+                fctx,
+                c.with_session(|s| onecall::resolve_data(s, &Subject::Address(addr))),
+            );
         }
     })?;
 
@@ -316,12 +322,8 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 fctx.result_null();
                 return;
             }
-            match define_c_decls(&c, &args[0].as_text(), true) {
-                Ok(v) => {
-                    fctx.invalidate_cached_tables();
-                    fctx.result_text(v.to_string());
-                }
-                Err(e) => fctx.result_error(e.to_string()),
+            if answer_result(fctx, define_c_decls(&c, &args[0].as_text(), true)) {
+                fctx.invalidate_cached_tables();
             }
         }
     })?;
@@ -380,14 +382,13 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                     author: Some("zwordsql".to_owned()),
                     expected_revision: None,
                 };
-                match c
-                    .write_with_session(|s| type_tools::apply(s, &req, &writer, TypeBudgets::cli()))
-                {
-                    Ok(v) => {
-                        fctx.invalidate_cached_tables();
-                        fctx.result_text(v.to_string());
-                    }
-                    Err(e) => fctx.result_error(e.to_string()),
+                if answer_result(
+                    fctx,
+                    c.write_with_session(|s| {
+                        type_tools::apply(s, &req, &writer, TypeBudgets::cli())
+                    }),
+                ) {
+                    fctx.invalidate_cached_tables();
                 }
             }
         })?;
@@ -396,13 +397,13 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     db.register_function("apply_signatures", 0, FunctionFlags::NONE, {
         let c = Rc::clone(&ctx);
         move |fctx, _args| {
-            let opts = ApplyOptions::default();
-            match c.write_with_session(|s| libsig::apply(s, &opts)) {
-                Ok(v) => {
-                    fctx.invalidate_cached_tables();
-                    fctx.result_text(v.to_string());
-                }
-                Err(e) => fctx.result_error(e.to_string()),
+            let opts = ApplyOptions {
+                build_system: true,
+                limit: 32,
+                ..ApplyOptions::default()
+            };
+            if answer_result(fctx, c.write_with_session(|s| libsig::apply(s, &opts))) {
+                fctx.invalidate_cached_tables();
             }
         }
     })?;
@@ -416,50 +417,10 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             }
             let text = args[0].as_text();
             let addr = args[1].as_i64() as u64;
-            match c.with_session(|s| patch_tools::assemble(s, addr, &text, false)) {
-                Ok(v) => fctx.result_text(v.to_string()),
-                Err(e) => fctx.result_error(e.to_string()),
-            }
-        }
-    })?;
-
-    db.register_function("emulate", 2, FunctionFlags::NONE, {
-        let c = Rc::clone(&ctx);
-        move |fctx, args| {
-            if args[0].is_null() {
-                fctx.result_null();
-                return;
-            }
-            let addr = args[0].as_i64() as u64;
-            let opts_json: serde_json::Value =
-                if args[1].is_null() || args[1].as_text().trim().is_empty() {
-                    serde_json::json!({})
-                } else {
-                    match serde_json::from_str(&args[1].as_text()) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            fctx.result_error(format!("invalid emulate options JSON: {e}"));
-                            return;
-                        }
-                    }
-                };
-            match onecall_emulate::request_from_json(&opts_json) {
-                Ok((req, render)) => {
-                    match c.with_session(|s| {
-                        onecall_emulate::emulate(
-                            s,
-                            &Subject::Address(addr),
-                            req,
-                            render,
-                            Detail::Brief,
-                        )
-                    }) {
-                        Ok(v) => fctx.result_text(v.to_string()),
-                        Err(e) => fctx.result_error(e.to_string()),
-                    }
-                }
-                Err(e) => fctx.result_error(e.to_string()),
-            }
+            answer_result(
+                fctx,
+                c.with_session(|s| patch_tools::assemble(s, addr, &text, false)),
+            );
         }
     })?;
 
@@ -493,20 +454,7 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
         move |fctx, args| {
             let max_cands = args[0].as_i32().max(1) as usize;
             let res = (|| -> Result<serde_json::Value> {
-                let prep = sweep::prepare_sweep_with_snapshot(
-                    &c.store_root,
-                    &c.binary_id,
-                    DiscoveryLimits::default(),
-                    &c.snapshot,
-                )?;
-                let prog = sweep::run_sweep_slice_with_snapshot(
-                    &c.store_root,
-                    &c.binary_id,
-                    &prep.sweep_id,
-                    max_cands,
-                    &c.snapshot,
-                )?;
-                Ok(serde_json::to_value(&prog)?)
+                Ok(serde_json::to_value(c.sweep(max_cands)?)?)
             })();
             match res {
                 Ok(v) => fctx.result_text(v.to_string()),
@@ -516,4 +464,23 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     })?;
 
     Ok(())
+}
+
+fn answer_result(fctx: &mut FunctionContext<'_>, answer: Result<serde_json::Value>) -> bool {
+    match answer {
+        Ok(v) => match zword_refusal(&v) {
+            Some(message) => {
+                fctx.result_error(message);
+                false
+            }
+            None => {
+                fctx.result_text(v.to_string());
+                true
+            }
+        },
+        Err(e) => {
+            fctx.result_error(e.to_string());
+            false
+        }
+    }
 }

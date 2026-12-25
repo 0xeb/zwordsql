@@ -7,23 +7,26 @@
 use std::rc::Rc;
 
 use anyhow::Result;
-use libxsql::{Database, cached_table, set_vtab_error};
+use libxsql::{ColumnType, Database, cached_table, set_vtab_error};
 use zword::annotations;
 use zword::types::{
-    model::{DefKind, Ty},
+    builtin,
+    c::Resolver,
+    layout,
+    model::{Abi, DefKind, Ty, TypeDef},
     store as type_store,
     tools::{self as type_tools, Define},
 };
 
-use crate::context::ZwordContext;
+use crate::context::{ZwordContext, zword_refusal};
 
 #[derive(Clone)]
 struct TypeRow {
     ordinal: i32,
     name: String,
     kind: String,
-    size: i64,
-    align: i32,
+    size: Option<i64>,
+    align: Option<i32>,
     member_count: i32,
     definition: String,
     provenance: String,
@@ -55,7 +58,7 @@ struct TypeFuncArgRow {
     arg_idx: i32,
     arg_name: String,
     arg_type: String,
-    calling_conv: String,
+    calling_conv: Option<String>,
     return_type: String,
 }
 
@@ -69,38 +72,54 @@ struct AppliedTypeRow {
 }
 
 fn format_ty(ty: &Ty) -> String {
-    match ty {
-        Ty::Void => "void".to_owned(),
-        Ty::Base { name, .. } => name.clone(),
-        Ty::Pointer { to, reference, .. } => {
-            if *reference {
-                format!("{}&", format_ty(to))
-            } else {
-                format!("{}*", format_ty(to))
-            }
+    zword::types::c::render(ty, "").trim().to_owned()
+}
+
+struct StoredDefs(Vec<TypeDef>);
+
+impl Resolver for StoredDefs {
+    fn lookup(&self, kind: DefKind, name: &str) -> Option<TypeDef> {
+        self.0
+            .iter()
+            .find(|d| d.kind == kind && d.name == name)
+            .cloned()
+    }
+}
+
+struct Layout {
+    abi: Option<(Abi, builtin::BuiltinResolver)>,
+    stored: StoredDefs,
+}
+
+impl Layout {
+    fn new(ctx: &ZwordContext, defs: &[(TypeDef, String)]) -> Self {
+        let config = ctx
+            .load_annotations()
+            .and_then(|a| type_store::config_of(&a))
+            .or_else(|| type_store::abi_for(&ctx.image.info.format, &ctx.image.info.architecture));
+        Self {
+            abi: config.map(|(abi, platform)| {
+                let builtin = builtin::builtin_resolver(platform, &abi);
+                (abi, builtin)
+            }),
+            stored: StoredDefs(defs.iter().map(|(d, _)| d.clone()).collect()),
         }
-        Ty::Array { of, count } => match count {
-            Some(n) => format!("{}[{n}]", format_ty(of)),
-            None => format!("{}[]", format_ty(of)),
-        },
-        Ty::Named { kind, name } => format!("{} {name}", kind.keyword()),
-        Ty::Function(sig) => {
-            let ret = format_ty(&sig.ret());
-            let args = sig
-                .params
-                .iter()
-                .map(|(n, t)| {
-                    if n.is_empty() {
-                        format_ty(t)
-                    } else {
-                        format!("{} {n}", format_ty(t))
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{ret}({args})")
-        }
-        other => format!("{other:?}"),
+    }
+
+    fn size_align(&self, def: &TypeDef) -> Option<(u64, u32)> {
+        let (abi, builtin) = self.abi.as_ref()?;
+        let chain = builtin::Chain {
+            first: &self.stored,
+            then: builtin,
+        };
+        let ty = match def.kind {
+            DefKind::Typedef => def.target.clone()?,
+            kind => Ty::Named {
+                kind,
+                name: def.name.clone(),
+            },
+        };
+        layout::size_align(&ty, abi, &chain)
     }
 }
 
@@ -183,17 +202,25 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
-                for (i, (def, prov)) in collect_type_defs(&c).into_iter().enumerate() {
+                let defs = collect_type_defs(&c);
+                let layout = Layout::new(&c, &defs);
+                for (i, (def, prov)) in defs.into_iter().enumerate() {
                     let member_count = match def.kind {
                         DefKind::Enum => def.enumerators.len() as i32,
                         _ => def.fields.len() as i32,
+                    };
+                    let (size, align) = match (def.size, def.align) {
+                        (Some(s), Some(a)) => (Some(s as i64), Some(a as i32)),
+                        _ => layout
+                            .size_align(&def)
+                            .map_or((None, None), |(s, a)| (Some(s as i64), Some(a as i32))),
                     };
                     cache.push(TypeRow {
                         ordinal: (i + 1) as i32,
                         name: def.name.clone(),
                         kind: def.kind.keyword().to_owned(),
-                        size: def.size.unwrap_or(0) as i64,
-                        align: def.align.unwrap_or(0) as i32,
+                        size,
+                        align,
                         member_count,
                         definition: render_def(&def),
                         provenance: prov,
@@ -204,8 +231,14 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
         .column_int("ordinal", |r| r.ordinal)
         .column_text("name", |r| r.name.clone())
         .column_text("kind", |r| r.kind.clone())
-        .column_i64("size", |r| r.size)
-        .column_int("align", |r| r.align)
+        .column("size", ColumnType::Integer, |ctx, r| match r.size {
+            Some(s) => ctx.result_i64(s),
+            None => ctx.result_null(),
+        })
+        .column("align", ColumnType::Integer, |ctx, r| match r.align {
+            Some(a) => ctx.result_int(a),
+            None => ctx.result_null(),
+        })
         .column_int("member_count", |r| r.member_count)
         .column_text("definition", |r| r.definition.clone())
         .column_text("provenance", |r| r.provenance.clone())
@@ -219,11 +252,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 };
                 match define_c_decls(&c, &decl, true) {
                     Ok(v) => {
-                        if v.get("status").and_then(|s| s.as_str()) == Some("refused") {
-                            let msg = v
-                                .get("message")
-                                .and_then(|m| m.as_str())
-                                .unwrap_or("type definition refused");
+                        if let Some(msg) = zword_refusal(&v) {
                             set_vtab_error(msg);
                             false
                         } else {
@@ -320,7 +349,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                     };
                     let func_name = c.name_at(addr).unwrap_or_else(|| format!("sub_{addr:x}"));
                     let ret = format_ty(&sig.ret());
-                    let cc = sig.calling_convention.clone().unwrap_or_default();
+                    let cc = sig.calling_convention.clone();
                     for (idx, (pname, pty)) in sig.params.iter().enumerate() {
                         cache.push(TypeFuncArgRow {
                             func_addr: addr as i64,
@@ -340,7 +369,12 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
         .column_int("arg_idx", |r| r.arg_idx)
         .column_text("arg_name", |r| r.arg_name.clone())
         .column_text("arg_type", |r| r.arg_type.clone())
-        .column_text("calling_conv", |r| r.calling_conv.clone())
+        .column("calling_conv", ColumnType::Text, |ctx, r| {
+            match &r.calling_conv {
+                Some(cc) => ctx.result_text(cc),
+                None => ctx.result_null(),
+            }
+        })
         .column_text("return_type", |r| r.return_type.clone())
         .index_on("func_addr", |r| r.func_addr)
         .build()?;

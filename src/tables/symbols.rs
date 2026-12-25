@@ -9,16 +9,18 @@ use std::rc::Rc;
 
 use anyhow::Result;
 use libxsql::{
-    Database, FunctionContext, RowIterator, cached_table, set_vtab_error, vtab_interrupted,
+    ColumnType, Database, FunctionContext, RowIterator, cached_table, set_vtab_error,
+    vtab_interrupted,
 };
-use zword::annotations::{self, Edit};
-use zword::function_index::{NameKind, evidence};
+use zword::annotations::{self, AnnotationSet, Edit};
+use zword::function_index::{FunctionIndex, Name, NameKind, evidence};
 use zword::libsig;
 use zword::pe_metadata;
 use zword::pe_resources::{self, Limits as ResLimits, ResKey, ResourceReader};
 use zword::symbols::{self, SymbolOutcome, SymbolQuery};
+use zword::types::store as type_store;
 
-use crate::context::ZwordContext;
+use crate::context::{ZwordContext, zword_refusal};
 use crate::tables::VecRowIter;
 
 #[derive(Clone)]
@@ -26,7 +28,6 @@ struct NameRow {
     addr: i64,
     name: String,
     kind: String,
-    is_public: i32,
     detail: Option<String>,
 }
 
@@ -64,7 +65,7 @@ struct ExportRow {
 struct ImportRow {
     addr: i64,
     name: String,
-    ordinal: i64,
+    ordinal: Option<i64>,
     module: String,
     module_idx: i32,
     is_delay: i32,
@@ -96,6 +97,7 @@ struct BookmarkRow {
 #[derive(Clone)]
 struct SignatureRow {
     addr: i64,
+    status: String,
     name: String,
     library: String,
     confidence: String,
@@ -103,6 +105,13 @@ struct SignatureRow {
 }
 
 fn fmt_res_key(k: &ResKey) -> String {
+    match k {
+        ResKey::Id(id) => id.to_string(),
+        ResKey::Name(s) => s.clone(),
+    }
+}
+
+fn fmt_res_type(k: &ResKey) -> String {
     match k {
         ResKey::Id(id) => pe_resources::type_name(*id)
             .map(str::to_owned)
@@ -116,12 +125,115 @@ fn emit_name_col(r: &NameRow, ctx: &mut FunctionContext<'_>, col: i32) {
         0 => ctx.result_i64(r.addr),
         1 => ctx.result_text(&r.name),
         2 => ctx.result_text(&r.kind),
-        3 => ctx.result_i32(r.is_public),
-        4 => match &r.detail {
+        3 => match &r.detail {
             Some(d) => ctx.result_text(d),
             None => ctx.result_null(),
         },
         _ => ctx.result_null(),
+    }
+}
+
+fn index_name_at(idx: &FunctionIndex, addr: u64) -> Option<Name<'_>> {
+    if let Some(f) = idx.at_entry(addr)
+        && let Some(n) = idx.function_name(&f)
+    {
+        return Some(n);
+    }
+    (0..idx.name_count())
+        .map(|ord| idx.name(ord))
+        .find(|n| n.address == addr)
+}
+
+fn user_name_at(annots: &AnnotationSet, addr: u64) -> Option<(&str, &'static str)> {
+    annots
+        .function_name(addr)
+        .map(|n| (n, "user_function"))
+        .or_else(|| annots.global_name(addr).map(|n| (n, "user_global")))
+        .or_else(|| crate::context::typed_name(annots, addr))
+}
+
+fn name_row(
+    addr: u64,
+    own: Option<Name<'_>>,
+    user: Option<(&str, &'static str)>,
+    is_function: bool,
+) -> Option<NameRow> {
+    match (user, own) {
+        (Some((name, kind)), own) => Some(NameRow {
+            addr: addr as i64,
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            detail: own.map(|n| n.name.to_owned()),
+        }),
+        (None, Some(n)) => Some(NameRow {
+            addr: addr as i64,
+            name: n.name.to_owned(),
+            kind: format!("{:?}", n.kind).to_lowercase(),
+            detail: n.detail.map(str::to_owned),
+        }),
+        (None, None) if is_function => Some(NameRow {
+            addr: addr as i64,
+            name: format!("sub_{addr:x}"),
+            kind: "function".to_owned(),
+            detail: None,
+        }),
+        (None, None) => None,
+    }
+}
+
+fn name_row_at(ctx: &ZwordContext, addr: u64) -> Option<NameRow> {
+    let idx = ctx.ensure_fn_index().ok()?;
+    let annots = ctx.load_annotations();
+    let user = annots.as_deref().and_then(|a| user_name_at(a, addr));
+    let is_function = idx.at_entry(addr).is_some();
+    name_row(addr, index_name_at(&idx, addr), user, is_function)
+}
+
+fn set_user_name(ctx: &ZwordContext, addr: u64, name: &str) -> bool {
+    if let Err(msg) = annotations::validate_name(name) {
+        set_vtab_error(format!("names: {msg}"));
+        return false;
+    }
+    if let Err(e) = ctx.require_in_binary(addr) {
+        set_vtab_error(format!("names: {e}"));
+        return false;
+    }
+    let is_function = ctx
+        .ensure_fn_index()
+        .is_ok_and(|idx| idx.at_entry(addr).is_some());
+    let (kind, other) = if is_function {
+        (annotations::FUNCTION_NAME, annotations::GLOBAL_NAME)
+    } else {
+        (annotations::GLOBAL_NAME, annotations::FUNCTION_NAME)
+    };
+    let key = annotations::address_key(addr);
+    let mut edits = vec![Edit::set(kind, key.clone(), serde_json::json!(name))];
+    let has_other = ctx.load_annotations().is_some_and(|a| {
+        if is_function {
+            a.global_name(addr).is_some()
+        } else {
+            a.function_name(addr).is_some()
+        }
+    });
+    if has_other {
+        edits.push(Edit::remove(other, key));
+    }
+    match ctx.apply_annotation(&edits) {
+        Ok(()) => true,
+        Err(e) => {
+            set_vtab_error(format!("names: {e}"));
+            false
+        }
+    }
+}
+
+const FUNCTION_COMMENT_ROWID_BIT: i64 = 1 << 62;
+
+fn comment_rowid(addr: i64, kind: &str) -> i64 {
+    if kind == annotations::FUNCTION_COMMENT {
+        addr ^ FUNCTION_COMMENT_ROWID_BIT
+    } else {
+        addr
     }
 }
 
@@ -139,94 +251,158 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                     set_vtab_error("failed to build FunctionIndex");
                     return;
                 };
+                let mut own: BTreeMap<u64, usize> = BTreeMap::new();
                 for ord in 0..idx.name_count() {
                     if (ord & 511) == 0 && vtab_interrupted() {
-                        break;
+                        return;
                     }
-                    let n = idx.name(ord);
-                    cache.push(NameRow {
-                        addr: n.address as i64,
-                        name: n.name.to_owned(),
-                        kind: format!("{:?}", n.kind).to_lowercase(),
-                        is_public: 1,
-                        detail: n.detail.map(str::to_owned),
-                    });
+                    own.entry(idx.name(ord).address).or_insert(ord);
                 }
-                if let Some(annots) = c.load_annotations() {
-                    for (k, entry) in annots.kind(annotations::FUNCTION_NAME) {
-                        if let (Some(addr), Some(name)) =
-                            (annotations::parse_address_key(k), entry.value.as_str())
-                        {
-                            cache.push(NameRow {
-                                addr: addr as i64,
-                                name: name.to_owned(),
-                                kind: "user_function".to_owned(),
-                                is_public: 1,
-                                detail: Some("annotation".to_owned()),
-                            });
+                for (addr, ord) in &mut own {
+                    if let Some(f) = idx.at_entry(*addr)
+                        && let Some(n) = idx.function_name(&f)
+                    {
+                        *ord = n.ordinal;
+                    }
+                }
+                let annots = c.load_annotations();
+                let mut user: BTreeMap<u64, (&str, &'static str)> = BTreeMap::new();
+                if let Some(a) = annots.as_deref() {
+                    for kind in [
+                        annotations::GLOBAL_NAME,
+                        annotations::FUNCTION_NAME,
+                        type_store::SIGNATURE,
+                        type_store::GLOBAL,
+                    ] {
+                        for (k, _) in a.kind(kind) {
+                            if let Some(addr) = annotations::parse_address_key(k)
+                                && let Some(found) = user_name_at(a, addr)
+                            {
+                                user.insert(addr, found);
+                            }
                         }
                     }
-                    for (k, entry) in annots.kind(annotations::GLOBAL_NAME) {
-                        if let (Some(addr), Some(name)) =
-                            (annotations::parse_address_key(k), entry.value.as_str())
-                        {
-                            cache.push(NameRow {
-                                addr: addr as i64,
-                                name: name.to_owned(),
-                                kind: "user_global".to_owned(),
-                                is_public: 1,
-                                detail: Some("annotation".to_owned()),
-                            });
-                        }
+                }
+                let functions: std::collections::BTreeSet<u64> =
+                    (0..idx.len()).map(|o| idx.function(o).address).collect();
+                let addrs: std::collections::BTreeSet<u64> = own
+                    .keys()
+                    .chain(user.keys())
+                    .chain(functions.iter())
+                    .copied()
+                    .collect();
+                cache.reserve(addrs.len());
+                for addr in addrs {
+                    let index_name = own.get(&addr).map(|&ord| idx.name(ord));
+                    let is_function = functions.contains(&addr);
+                    if let Some(row) =
+                        name_row(addr, index_name, user.get(&addr).copied(), is_function)
+                    {
+                        cache.push(row);
                     }
                 }
             }
         })
+        .rowid(|r| r.addr)
+        .row_lookup({
+            let c = Rc::clone(&ctx);
+            move |rowid| name_row_at(&c, rowid as u64)
+        })
         .column_i64("addr", |r| r.addr)
-        .column_text("name", |r| r.name.clone())
+        .column_text_rw("name", |r| r.name.clone(), {
+            let c = Rc::clone(&ctx);
+            move |row, new_name| {
+                if set_user_name(&c, row.addr as u64, new_name) {
+                    row.name = new_name.to_owned();
+                    true
+                } else {
+                    false
+                }
+            }
+        })
         .column_text("kind", |r| r.kind.clone())
-        .column_int("is_public", |r| r.is_public)
         .column_text_nullable("detail", |r| r.detail.clone())
         .filter_eq_text(
             "name",
             {
                 let c = Rc::clone(&ctx);
                 move |wanted| {
-                    let mut rows = Vec::new();
+                    let mut rows: Vec<NameRow> = Vec::new();
+                    let mut seen = std::collections::BTreeSet::new();
+                    let mut push = |addr: u64| {
+                        if seen.insert(addr)
+                            && let Some(row) = name_row_at(&c, addr)
+                            && row.name == wanted
+                        {
+                            rows.push(row);
+                        }
+                    };
+                    if let Some((addr, _)) = c.load_annotations().and_then(|a| a.named(wanted)) {
+                        push(addr);
+                    }
+                    if let Some(addr) = wanted
+                        .strip_prefix("sub_")
+                        .and_then(|h| u64::from_str_radix(h, 16).ok())
+                    {
+                        push(addr);
+                    }
                     if let Ok(idx) = c.ensure_fn_index() {
                         for ord in idx.names_exact(wanted) {
-                            let n = idx.name(ord);
-                            rows.push(NameRow {
-                                addr: n.address as i64,
-                                name: n.name.to_owned(),
-                                kind: format!("{:?}", n.kind).to_lowercase(),
-                                is_public: 1,
-                                detail: n.detail.map(str::to_owned),
-                            });
+                            push(idx.name(ord).address);
                         }
                     }
-                    if let Some(annots) = c.load_annotations()
-                        && let Some((addr, is_fn)) = annots.named(wanted)
-                    {
-                        rows.push(NameRow {
-                            addr: addr as i64,
-                            name: wanted.to_owned(),
-                            kind: if is_fn {
-                                "user_function".to_owned()
-                            } else {
-                                "user_global".to_owned()
-                            },
-                            is_public: 1,
-                            detail: Some("annotation".to_owned()),
-                        });
-                    }
-                    Box::new(VecRowIter::new(rows, |_, i| i as i64 + 1, emit_name_col))
+                    Box::new(VecRowIter::new(rows, |r, _| r.addr, emit_name_col))
                         as Box<dyn RowIterator>
                 }
             },
             3.0,
             1.0,
         )
+        .insertable({
+            let c = Rc::clone(&ctx);
+            move |vals| {
+                if vals.len() < 2 || vals[0].is_null() || vals[1].is_null() {
+                    set_vtab_error("names: INSERT requires addr and name");
+                    return false;
+                }
+                set_user_name(&c, vals[0].as_i64() as u64, &vals[1].as_text())
+            }
+        })
+        .deletable({
+            let c = Rc::clone(&ctx);
+            move |row| {
+                let addr = row.addr as u64;
+                let key = annotations::address_key(addr);
+                let mut edits = Vec::new();
+                if let Some(a) = c.load_annotations() {
+                    if a.function_name(addr).is_some() {
+                        edits.push(Edit::remove(annotations::FUNCTION_NAME, key.clone()));
+                    }
+                    if a.global_name(addr).is_some() {
+                        edits.push(Edit::remove(annotations::GLOBAL_NAME, key));
+                    }
+                }
+                if edits.is_empty() {
+                    let from = if row.kind == "signature" || row.kind == "typed_global" {
+                        "a saved type (change it with apply_type)"
+                    } else {
+                        "the binary"
+                    };
+                    set_vtab_error(format!(
+                        "names: {} at 0x{addr:x} comes from {from}; only names you gave can be removed",
+                        row.name
+                    ));
+                    return false;
+                }
+                match c.apply_annotation(&edits) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        set_vtab_error(format!("names: {e}"));
+                        false
+                    }
+                }
+            }
+        })
         .index_on("addr", |r| r.addr)
         .build()?;
     db.register_and_create_cached_table(&names_def)?;
@@ -294,7 +470,13 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 let mut ord = 0i64;
                 if let Some(entry) = c.image.info.entry {
                     let name = c
-                        .name_at(entry)
+                        .ensure_fn_index()
+                        .ok()
+                        .filter(|idx| idx.at_entry(entry).is_some())
+                        .map(|idx| {
+                            c.display_func_name(&idx, c.load_annotations().as_deref(), entry)
+                        })
+                        .or_else(|| c.name_at(entry))
                         .unwrap_or_else(|| format!("entry_{entry:x}"));
                     cache.push(EntryRow {
                         ordinal: ord,
@@ -442,7 +624,10 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                         cache.push(ImportRow {
                             addr: n.address as i64,
                             name: n.name.to_owned(),
-                            ordinal: 0,
+                            ordinal: n
+                                .name
+                                .strip_prefix("ordinal#")
+                                .and_then(|o| o.parse::<i64>().ok()),
                             module,
                             module_idx,
                             is_delay,
@@ -454,7 +639,10 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
         .rowid(|r| r.addr)
         .column_i64("addr", |r| r.addr)
         .column_text("name", |r| r.name.clone())
-        .column_i64("ordinal", |r| r.ordinal)
+        .column("ordinal", ColumnType::Integer, |ctx, r| match r.ordinal {
+            Some(o) => ctx.result_i64(o),
+            None => ctx.result_null(),
+        })
         .column_text("module", |r| r.module.clone())
         .column_int("module_idx", |r| r.module_idx)
         .column_int("is_delay", |r| r.is_delay)
@@ -475,7 +663,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 };
                 for e in &reader.tree.entries {
                     cache.push(PeResourceRow {
-                        res_type: fmt_res_key(&e.type_key),
+                        res_type: fmt_res_type(&e.type_key),
                         res_id: fmt_res_key(&e.name),
                         lang: fmt_res_key(&e.language),
                         rva: i64::from(e.data_rva),
@@ -517,22 +705,26 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 }
             }
         })
-        .rowid(|r| r.addr)
+        .rowid(|r| comment_rowid(r.addr, &r.kind))
         .row_lookup({
             let c = Rc::clone(&ctx);
             move |rowid| {
-                let addr = rowid as u64;
                 let annots = c.load_annotations()?;
-                for kind in [annotations::ADDRESS_COMMENT, annotations::FUNCTION_COMMENT] {
-                    if let Some(text) = annots.comment(kind, addr) {
-                        return Some(CommentRow {
-                            addr: rowid,
-                            comment: text.to_owned(),
-                            kind: kind.to_owned(),
-                        });
-                    }
-                }
-                None
+                [
+                    (annotations::ADDRESS_COMMENT, rowid),
+                    (
+                        annotations::FUNCTION_COMMENT,
+                        rowid ^ FUNCTION_COMMENT_ROWID_BIT,
+                    ),
+                ]
+                .into_iter()
+                .find_map(|(kind, addr)| {
+                    annots.comment(kind, addr as u64).map(|text| CommentRow {
+                        addr,
+                        comment: text.to_owned(),
+                        kind: kind.to_owned(),
+                    })
+                })
             }
         })
         .column_i64("addr", |r| r.addr)
@@ -574,6 +766,10 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                         annotations::ADDRESS_COMMENT,
                         annotations::FUNCTION_COMMENT
                     ));
+                    return false;
+                }
+                if let Err(e) = c.require_in_binary(addr) {
+                    set_vtab_error(format!("comments: {e}"));
                     return false;
                 }
                 let edit = Edit::set(
@@ -664,6 +860,10 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             move |vals| {
                 let addr = vals[0].as_i64() as u64;
                 let desc = vals[1].as_text();
+                if let Err(e) = c.require_in_binary(addr) {
+                    set_vtab_error(format!("bookmarks: {e}"));
+                    return false;
+                }
                 let key = format!("bookmark_{}", annotations::address_key(addr));
                 let edit = Edit::set(annotations::NOTE, key, serde_json::json!(desc));
                 match c.apply_annotation(&[edit]) {
@@ -698,42 +898,56 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
-                let listing = libsig::Listing::default();
-                let Ok(val) = c.with_session(|s| libsig::matches(s, &listing, false)) else {
-                    return;
+                let mut listing = libsig::Listing {
+                    limit: libsig::MAX_LIMIT,
+                    ..Default::default()
                 };
-                if let Some(arr) = val.get("matches").and_then(|x| x.as_array()) {
-                    for m in arr {
-                        let addr = m
-                            .get("address")
-                            .and_then(|x| x.as_str())
-                            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-                            .unwrap_or(0) as i64;
+                loop {
+                    let val = match c.with_session(|s| libsig::matches(s, &listing, false)) {
+                        Ok(val) => val,
+                        Err(e) => return set_vtab_error(e.to_string()),
+                    };
+                    if val.get("status").and_then(|s| s.as_str()) == Some("not_applied") {
+                        return;
+                    }
+                    if let Some(message) = zword_refusal(&val) {
+                        return set_vtab_error(message);
+                    }
+                    for m in val
+                        .get("rows")
+                        .and_then(|x| x.as_array())
+                        .into_iter()
+                        .flatten()
+                    {
+                        let text = |key: &str| {
+                            m.get(key).and_then(|x| x.as_str()).unwrap_or("").to_owned()
+                        };
                         cache.push(SignatureRow {
-                            addr,
-                            name: m
-                                .get("name")
+                            addr: m
+                                .get("address")
                                 .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .to_owned(),
-                            library: m
-                                .get("library")
-                                .or_else(|| m.get("set"))
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .to_owned(),
-                            confidence: m
-                                .get("confidence")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .to_owned(),
+                                .and_then(|s| {
+                                    u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
+                                })
+                                .unwrap_or(0) as i64,
+                            status: text("status"),
+                            name: text("name"),
+                            library: text("set"),
+                            confidence: text("confidence"),
                             raw_json: m.to_string(),
                         });
+                    }
+                    match val.get("next_offset").and_then(|x| x.as_u64()) {
+                        Some(next) if next as usize > listing.offset => {
+                            listing.offset = next as usize
+                        }
+                        _ => return,
                     }
                 }
             }
         })
         .column_i64("addr", |r| r.addr)
+        .column_text("status", |r| r.status.clone())
         .column_text("name", |r| r.name.clone())
         .column_text("library", |r| r.library.clone())
         .column_text("confidence", |r| r.confidence.clone())

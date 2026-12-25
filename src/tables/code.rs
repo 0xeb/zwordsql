@@ -21,7 +21,7 @@ use zword::annotations::{self, Edit};
 use zword::function_definitions::{self, Requested as FnDefRequested};
 
 use crate::context::ZwordContext;
-use crate::tables::{VecGen, VecRowIter};
+use crate::tables::{VecGen, VecRowIter, read_failure};
 
 #[derive(Clone)]
 struct FuncRow {
@@ -360,9 +360,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                     author: Some("zwordsql".to_owned()),
                     expected_revision: None,
                 };
-                match c
-                    .write_with_session(|s| function_definitions::define(s, &[req], false, &writer))
-                {
+                match c.write_tool(|s| function_definitions::define(s, &[req], false, &writer)) {
                     Ok(_) => true,
                     Err(e) => {
                         set_vtab_error(e.to_string());
@@ -392,6 +390,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let func_addr = args[0].as_i64() as u64;
                     let rows = match c.analyze_func(func_addr) {
                         Ok(g) => g
@@ -414,11 +413,12 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                             })
                             .collect(),
                         Err(e) => {
-                            set_vtab_error(e.to_string());
+                            failure = read_failure(&e);
                             Vec::new()
                         }
                     };
-                    Box::new(VecGen::new(rows, |r, _| r.start_addr)) as Box<dyn Generator<BlockRow>>
+                    Box::new(VecGen::new(rows, |r, _| r.start_addr).or_fail(failure))
+                        as Box<dyn Generator<BlockRow>>
                 }
             },
             10.0,
@@ -439,6 +439,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let func_addr = args[0].as_i64() as u64;
                     let mut rows = Vec::new();
                     match c.analyze_func(func_addr) {
@@ -453,9 +454,10 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                                 }
                             }
                         }
-                        Err(e) => set_vtab_error(e.to_string()),
+                        Err(e) => failure = read_failure(&e),
                     }
-                    Box::new(VecGen::new(rows, |_, i| i as i64 + 1)) as Box<dyn Generator<EdgeRow>>
+                    Box::new(VecGen::new(rows, |_, i| i as i64 + 1).or_fail(failure))
+                        as Box<dyn Generator<EdgeRow>>
                 }
             },
             10.0,
@@ -478,6 +480,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let func_addr = args[0].as_i64() as u64;
                     let mut rows = Vec::new();
                     match c.analyze_func(func_addr) {
@@ -496,9 +499,10 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                             }
                         }
                         Ok(_) => {}
-                        Err(e) => set_vtab_error(e.to_string()),
+                        Err(e) => failure = read_failure(&e),
                     }
-                    Box::new(VecGen::new(rows, |r, _| r.block_addr)) as Box<dyn Generator<DomRow>>
+                    Box::new(VecGen::new(rows, |r, _| r.block_addr).or_fail(failure))
+                        as Box<dyn Generator<DomRow>>
                 }
             },
             15.0,
@@ -522,6 +526,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let func_addr = args[0].as_i64() as u64;
                     let mut rows = Vec::new();
                     match c.analyze_func(func_addr) {
@@ -541,9 +546,9 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                             }
                         }
                         Ok(_) => {}
-                        Err(e) => set_vtab_error(e.to_string()),
+                        Err(e) => failure = read_failure(&e),
                     }
-                    Box::new(VecGen::new(rows, |r, _| r.block_addr))
+                    Box::new(VecGen::new(rows, |r, _| r.block_addr).or_fail(failure))
                         as Box<dyn Generator<PostDomRow>>
                 }
             },
@@ -567,6 +572,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let func_addr = args[0].as_i64() as u64;
                     let mut rows = Vec::new();
                     match c.analyze_func(func_addr) {
@@ -582,9 +588,10 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                             }
                         }
                         Ok(_) => {}
-                        Err(e) => set_vtab_error(e.to_string()),
+                        Err(e) => failure = read_failure(&e),
                     }
-                    Box::new(VecGen::new(rows, |r, _| r.block_addr)) as Box<dyn Generator<SccRow>>
+                    Box::new(VecGen::new(rows, |r, _| r.block_addr).or_fail(failure))
+                        as Box<dyn Generator<SccRow>>
                 }
             },
             15.0,
@@ -610,15 +617,16 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 {
                     let c = Rc::clone(&ctx);
                     move |args| {
+                        let mut failure = None;
                         let func_addr = args[0].as_i64() as u64;
                         let rows = match c.analyze_func(func_addr) {
                             Ok(g) => collect_loops(&g, func_addr),
                             Err(e) => {
-                                set_vtab_error(e.to_string());
+                                failure = read_failure(&e);
                                 Vec::new()
                             }
                         };
-                        Box::new(VecGen::new(rows, |_, i| i as i64 + 1))
+                        Box::new(VecGen::new(rows, |_, i| i as i64 + 1).or_fail(failure))
                             as Box<dyn Generator<LoopRow>>
                     }
                 },
@@ -649,6 +657,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let func_addr = args[0].as_i64() as u64;
                     let mut rows = Vec::new();
                     match c.analyze_func(func_addr) {
@@ -706,9 +715,9 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                                 }
                             }
                         }
-                        Err(e) => set_vtab_error(e.to_string()),
+                        Err(e) => failure = read_failure(&e),
                     }
-                    Box::new(VecGen::new(rows, |r, _| r.call_addr))
+                    Box::new(VecGen::new(rows, |r, _| r.call_addr).or_fail(failure))
                         as Box<dyn Generator<DisasmCallRow>>
                 }
             },
@@ -735,6 +744,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let func_addr = args[0].as_i64() as u64;
                     let mut rows = Vec::new();
                     match c.analyze_func(func_addr) {
@@ -760,9 +770,9 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                                 }
                             }
                         }
-                        Err(e) => set_vtab_error(e.to_string()),
+                        Err(e) => failure = read_failure(&e),
                     }
-                    Box::new(VecGen::new(rows, |r, _| r.jump_addr))
+                    Box::new(VecGen::new(rows, |r, _| r.jump_addr).or_fail(failure))
                         as Box<dyn Generator<SwitchTableRow>>
                 }
             },
@@ -791,6 +801,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let func_addr = args[0].as_i64() as u64;
                     let mut rows = Vec::new();
                     match c.analyze_func(func_addr) {
@@ -812,9 +823,10 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                                 }
                             }
                         }
-                        Err(e) => set_vtab_error(e.to_string()),
+                        Err(e) => failure = read_failure(&e),
                     }
-                    Box::new(VecGen::new(rows, |r, _| r.addr)) as Box<dyn Generator<InsnRow>>
+                    Box::new(VecGen::new(rows, |r, _| r.addr).or_fail(failure))
+                        as Box<dyn Generator<InsnRow>>
                 }
             },
             20.0,
@@ -840,6 +852,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let func_addr = args[0].as_i64() as u64;
                     let mut rows = Vec::new();
                     match c.analyze_func(func_addr) {
@@ -867,9 +880,9 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                                 }
                             }
                         }
-                        Err(e) => set_vtab_error(e.to_string()),
+                        Err(e) => failure = read_failure(&e),
                     }
-                    Box::new(VecGen::new(rows, |_, i| i as i64 + 1))
+                    Box::new(VecGen::new(rows, |_, i| i as i64 + 1).or_fail(failure))
                         as Box<dyn Generator<InsnOperandRow>>
                 }
             },

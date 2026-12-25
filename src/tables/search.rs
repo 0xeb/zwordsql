@@ -7,13 +7,13 @@
 use std::rc::Rc;
 
 use anyhow::Result;
-use libxsql::{Database, Generator, generator_table, set_vtab_error};
+use libxsql::{Database, Generator, generator_table};
 use zword::annotations;
 use zword::onecall::Detail;
-use zword::search::{self, ByteSearch, CodeSource, ConstSearch, InsnSearch, Paging, Scope};
+use zword::search::{self, ByteSearch, CodeSource, ConstSearch, InsnSearch, Paging, Scope, known};
 
-use crate::context::ZwordContext;
-use crate::tables::VecGen;
+use crate::context::{ZwordContext, zword_refusal};
+use crate::tables::{PagedGen, VecGen, read_failure};
 
 #[derive(Clone)]
 struct ByteSearchRow {
@@ -82,51 +82,37 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 let c = Rc::clone(&ctx);
                 move |args| {
                     let pattern = args[0].as_text();
-                    let mut rows = Vec::new();
-                    let req = ByteSearch {
+                    let mut req = ByteSearch {
                         pattern: pattern.clone(),
                         scope: Scope::Mapped,
-                        paging: Paging {
-                            limit: search::MAX_LIMIT,
-                            detail: Detail::Brief,
-                            build_functions: true,
-                            ..Default::default()
-                        },
+                        paging: paging(Detail::Brief),
                     };
-                    match c.with_session(|s| search::search_bytes(s, &req)) {
-                        Ok(val) => {
-                            if let Some(hits) = val.get("hits").and_then(|v| v.as_array()) {
-                                for hit in hits {
-                                    rows.push(ByteSearchRow {
-                                        pattern: pattern.clone(),
-                                        addr: parse_hex(hit.get("address")),
-                                        file_offset: hit
-                                            .get("file_offset")
-                                            .and_then(|v| v.as_i64())
-                                            .unwrap_or(0),
-                                        func_addr: parse_hex(
-                                            hit.get("function")
-                                                .and_then(|f| f.get("address"))
-                                                .or_else(|| hit.get("function_address")),
-                                        ),
-                                        section: hit
-                                            .get("section")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_owned(),
-                                        matched_bytes: hit
-                                            .get("bytes")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_owned(),
-                                    });
-                                }
-                            }
-                        }
-                        Err(e) => set_vtab_error(e.to_string()),
-                    }
-                    Box::new(VecGen::new(rows, |_, i| i as i64 + 1))
-                        as Box<dyn Generator<ByteSearchRow>>
+                    let mut pages = SearchPages::new(Rc::clone(&c));
+                    let fetch = move || {
+                        let Some(hits) = pages.next(|s, cursor| {
+                            req.paging.cursor = cursor;
+                            search::search_bytes(s, &req)
+                        })?
+                        else {
+                            return Ok(None);
+                        };
+                        Ok(Some(
+                            hits.iter()
+                                .map(|hit| ByteSearchRow {
+                                    pattern: pattern.clone(),
+                                    addr: parse_hex(hit.get("address")),
+                                    file_offset: hit
+                                        .get("file_offset")
+                                        .and_then(|v| v.as_i64())
+                                        .unwrap_or(0),
+                                    func_addr: hit_function(hit),
+                                    section: text_of(hit, "section"),
+                                    matched_bytes: text_of(hit, "bytes"),
+                                })
+                                .collect(),
+                        ))
+                    };
+                    Box::new(PagedGen::new(Box::new(fetch))) as Box<dyn Generator<ByteSearchRow>>
                 }
             },
             50.0,
@@ -154,69 +140,35 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 let c = Rc::clone(&ctx);
                 move |args| {
                     let pattern = args[0].as_text();
-                    let mut rows = Vec::new();
-                    let req = InsnSearch {
+                    let mut req = InsnSearch {
                         pattern: pattern.clone(),
                         source: CodeSource::Auto,
                         section: None,
-                        paging: Paging {
-                            limit: search::MAX_LIMIT,
-                            detail: Detail::Brief,
-                            build_functions: true,
-                            ..Default::default()
-                        },
+                        paging: paging(Detail::Full),
                     };
-                    match c.with_session(|s| search::search_instructions(s, &req)) {
-                        Ok(val) => {
-                            if let Some(hits) = val.get("hits").and_then(|v| v.as_array()) {
-                                for hit in hits {
-                                    let disasm = hit
-                                        .get("instructions")
-                                        .and_then(|v| v.as_array())
-                                        .map(|arr| {
-                                            arr.iter()
-                                                .filter_map(|x| {
-                                                    x.get("text")
-                                                        .or_else(|| x.get("instruction"))
-                                                        .and_then(|t| t.as_str())
-                                                        .or_else(|| x.as_str())
-                                                })
-                                                .collect::<Vec<_>>()
-                                                .join("; ")
-                                        })
-                                        .or_else(|| {
-                                            hit.get("instruction")
-                                                .and_then(|v| v.as_str())
-                                                .map(str::to_owned)
-                                        })
-                                        .unwrap_or_default();
-                                    rows.push(InsnSearchRow {
-                                        pattern: pattern.clone(),
-                                        addr: parse_hex(hit.get("address")),
-                                        func_addr: parse_hex(
-                                            hit.get("function")
-                                                .and_then(|f| f.get("address"))
-                                                .or_else(|| hit.get("function_address")),
-                                        ),
-                                        section: hit
-                                            .get("section")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_owned(),
-                                        disasm,
-                                        bytes: hit
-                                            .get("bytes")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_owned(),
-                                    });
-                                }
-                            }
-                        }
-                        Err(e) => set_vtab_error(e.to_string()),
-                    }
-                    Box::new(VecGen::new(rows, |_, i| i as i64 + 1))
-                        as Box<dyn Generator<InsnSearchRow>>
+                    let mut pages = SearchPages::new(Rc::clone(&c));
+                    let fetch = move || {
+                        let Some(hits) = pages.next(|s, cursor| {
+                            req.paging.cursor = cursor;
+                            search::search_instructions(s, &req)
+                        })?
+                        else {
+                            return Ok(None);
+                        };
+                        Ok(Some(
+                            hits.iter()
+                                .map(|hit| InsnSearchRow {
+                                    pattern: pattern.clone(),
+                                    addr: parse_hex(hit.get("address")),
+                                    func_addr: hit_function(hit),
+                                    section: text_of(hit, "section"),
+                                    disasm: hit_code(hit, "text", "; "),
+                                    bytes: hit_code(hit, "bytes", " "),
+                                })
+                                .collect(),
+                        ))
+                    };
+                    Box::new(PagedGen::new(Box::new(fetch))) as Box<dyn Generator<InsnSearchRow>>
                 }
             },
             60.0,
@@ -300,6 +252,28 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                                 });
                             }
                         }
+                        for (key, _) in annots
+                            .as_deref()
+                            .into_iter()
+                            .flat_map(|a| a.kind(annotations::GLOBAL_NAME))
+                        {
+                            let Some(addr) = annotations::parse_address_key(key) else {
+                                continue;
+                            };
+                            let Some(name) = annots.as_deref().and_then(|a| a.global_name(addr))
+                            else {
+                                continue;
+                            };
+                            if name.to_ascii_lowercase().contains(&needle) {
+                                rows.push(GrepRow {
+                                    pattern: pattern.clone(),
+                                    entity_type: "user_global".to_owned(),
+                                    addr: addr as i64,
+                                    name: name.to_owned(),
+                                    detail: String::new(),
+                                });
+                            }
+                        }
                     }
                     if let Ok(strs) = c.ensure_strings() {
                         for s in strs.iter() {
@@ -353,99 +327,165 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
     Ok(())
 }
 
-fn run_const_search(ctx: &ZwordContext, query: &str) -> Box<dyn Generator<ConstSearchRow>> {
-    let mut rows = Vec::new();
-    let is_numeric = query.starts_with("0x")
-        || query.starts_with("0X")
-        || (!query.is_empty() && query.chars().all(|c| c.is_ascii_digit()));
-    let req = if query == "*" || query.is_empty() {
-        let mut all = Vec::new();
-        for family in ["aes", "crc32", "sha256", "sha1", "md5", "chacha", "rc4"] {
-            let r = ConstSearch {
-                name: Some(family.to_owned()),
-                paging: Paging {
-                    limit: 64,
-                    detail: Detail::Brief,
-                    build_functions: true,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            if let Ok(val) = ctx.with_session(|s| search::search_constants(s, &r)) {
-                collect_const_hits(&val, query, &mut all);
-            }
-        }
-        return Box::new(VecGen::new(all, |_, i| i as i64 + 1));
-    } else if is_numeric {
-        ConstSearch {
-            value: Some(query.to_owned()),
-            paging: Paging {
-                limit: search::MAX_LIMIT,
-                detail: Detail::Brief,
-                build_functions: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    } else {
-        ConstSearch {
-            name: Some(query.to_owned()),
-            paging: Paging {
-                limit: search::MAX_LIMIT,
-                detail: Detail::Brief,
-                build_functions: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    };
-
-    match ctx.with_session(|s| search::search_constants(s, &req)) {
-        Ok(val) => collect_const_hits(&val, query, &mut rows),
-        Err(e) => set_vtab_error(e.to_string()),
+fn paging(detail: Detail) -> Paging {
+    Paging {
+        limit: search::MAX_LIMIT,
+        detail,
+        build_functions: true,
+        ..Default::default()
     }
-    Box::new(VecGen::new(rows, |_, i| i as i64 + 1))
 }
 
-fn collect_const_hits(val: &serde_json::Value, query: &str, out: &mut Vec<ConstSearchRow>) {
-    if let Some(hits) = val.get("hits").and_then(|v| v.as_array()) {
-        for hit in hits {
-            out.push(ConstSearchRow {
-                query: query.to_owned(),
-                constant_name: hit
-                    .get("constant")
-                    .or_else(|| hit.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                addr: parse_hex(hit.get("address")),
-                func_addr: parse_hex(
-                    hit.get("function")
-                        .and_then(|f| f.get("address"))
-                        .or_else(|| hit.get("function_address")),
-                ),
-                section: hit
-                    .get("section")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                place: hit
-                    .get("place")
-                    .or_else(|| hit.get("kind"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                value_hex: hit
-                    .get("value")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                disasm: hit
-                    .get("instruction")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-            });
+struct SearchPages {
+    ctx: Rc<ZwordContext>,
+    cursor: Option<String>,
+    done: bool,
+}
+
+impl SearchPages {
+    fn new(ctx: Rc<ZwordContext>) -> Self {
+        Self {
+            ctx,
+            cursor: None,
+            done: false,
         }
     }
+
+    fn next(
+        &mut self,
+        mut call: impl FnMut(&zword::onecall::Session<'_>, Option<String>) -> Result<serde_json::Value>,
+    ) -> std::result::Result<Option<Vec<serde_json::Value>>, String> {
+        if self.done {
+            return Ok(None);
+        }
+        loop {
+            let answer = match self.ctx.with_session(|s| call(s, self.cursor.clone())) {
+                Ok(answer) => answer,
+                Err(e) => {
+                    self.done = true;
+                    return read_failure(&e).map_or(Ok(None), Err);
+                }
+            };
+            if answer.get("status").and_then(|s| s.as_str()) == Some("preparing") {
+                continue;
+            }
+            if let Some(message) = zword_refusal(&answer) {
+                self.done = true;
+                return Err(message);
+            }
+            self.cursor = answer
+                .get("next_cursor")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            self.done = self.cursor.is_none();
+            return Ok(Some(
+                answer
+                    .get("hits")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default(),
+            ));
+        }
+    }
+}
+
+fn text_of(hit: &serde_json::Value, key: &str) -> String {
+    hit.get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn hit_function(hit: &serde_json::Value) -> i64 {
+    parse_hex(
+        hit.get("function")
+            .or_else(|| hit.get("reached_in"))
+            .and_then(|f| f.get("address")),
+    )
+}
+
+fn hit_code(hit: &serde_json::Value, key: &str, sep: &str) -> String {
+    match hit.get("instructions").and_then(|v| v.as_array()) {
+        Some(insns) => insns
+            .iter()
+            .filter_map(|i| i.get(key).and_then(|v| v.as_str()))
+            .collect::<Vec<_>>()
+            .join(sep),
+        None => text_of(hit, key),
+    }
+}
+
+fn run_const_search(ctx: &Rc<ZwordContext>, query: &str) -> Box<dyn Generator<ConstSearchRow>> {
+    let is_numeric = query.starts_with("0x")
+        || query.starts_with("0X")
+        || query.starts_with('-')
+        || (!query.is_empty() && query.chars().all(|c| c.is_ascii_digit()));
+    let requests: Vec<ConstSearch> = if query == "*" {
+        known::KNOWN
+            .iter()
+            .map(|k| ConstSearch {
+                name: Some(k.name.to_owned()),
+                paging: paging(Detail::Full),
+                ..Default::default()
+            })
+            .collect()
+    } else if is_numeric {
+        vec![ConstSearch {
+            value: Some(query.to_owned()),
+            paging: paging(Detail::Full),
+            ..Default::default()
+        }]
+    } else {
+        vec![ConstSearch {
+            name: Some(query.to_owned()),
+            paging: paging(Detail::Full),
+            ..Default::default()
+        }]
+    };
+    let query = query.to_owned();
+    let mut requests = requests.into_iter();
+    let mut current = requests.next();
+    let mut pages = SearchPages::new(Rc::clone(ctx));
+    let fetch = move || loop {
+        let Some(req) = current.as_mut() else {
+            return Ok(None);
+        };
+        let page = pages.next(|s, cursor| {
+            req.paging.cursor = cursor;
+            search::search_constants(s, req)
+        })?;
+        match page {
+            Some(hits) => return Ok(Some(const_rows(&hits, &query))),
+            None => {
+                current = requests.next();
+                pages = SearchPages::new(Rc::clone(&pages.ctx));
+            }
+        }
+    };
+    Box::new(PagedGen::new(Box::new(fetch)))
+}
+
+fn const_rows(hits: &[serde_json::Value], query: &str) -> Vec<ConstSearchRow> {
+    hits.iter()
+        .map(|hit| ConstSearchRow {
+            query: query.to_owned(),
+            constant_name: hit
+                .get("label")
+                .and_then(|l| l.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned(),
+            addr: parse_hex(hit.get("address")),
+            func_addr: hit_function(hit),
+            section: text_of(hit, "section"),
+            place: text_of(hit, "kind"),
+            value_hex: hit
+                .get("value")
+                .or_else(|| hit.get("bytes"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned(),
+            disasm: hit_code(hit, "text", "; "),
+        })
+        .collect()
 }

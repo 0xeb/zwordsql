@@ -8,6 +8,7 @@ pub mod bindiff;
 pub mod code;
 pub mod dataflow;
 pub mod decompiler;
+pub mod emulation;
 pub mod graph;
 pub mod ir;
 pub mod memory;
@@ -26,7 +27,15 @@ use anyhow::Result;
 use libxsql::runtime_settings::RuntimeSettingsCore;
 use libxsql::{Database, FunctionContext, Generator, RowIterator};
 
-use crate::context::ZwordContext;
+use crate::context::{NothingAt, ZwordContext};
+
+pub fn read_failure(error: &anyhow::Error) -> Option<String> {
+    (!error.is::<NothingAt>()).then(|| error.to_string())
+}
+
+pub fn read_rows<T>(rows: anyhow::Result<Vec<T>>) -> std::result::Result<Vec<T>, String> {
+    rows.or_else(|e| read_failure(&e).map_or(Ok(Vec::new()), Err))
+}
 
 pub struct VecRowIter<T> {
     rows: Vec<T>,
@@ -87,6 +96,7 @@ pub struct VecGen<T> {
     rows: Vec<T>,
     pos: Option<usize>,
     rowid_fn: fn(&T, usize) -> i64,
+    error: Option<String>,
 }
 
 impl<T> VecGen<T> {
@@ -95,16 +105,42 @@ impl<T> VecGen<T> {
             rows,
             pos: None,
             rowid_fn,
+            error: None,
         }
     }
 
     pub fn empty(rowid_fn: fn(&T, usize) -> i64) -> Self {
         Self::new(Vec::new(), rowid_fn)
     }
+
+    pub fn failed(message: impl Into<String>, rowid_fn: fn(&T, usize) -> i64) -> Self {
+        Self {
+            error: Some(message.into()),
+            ..Self::empty(rowid_fn)
+        }
+    }
+
+    pub fn or_fail(mut self, failure: Option<String>) -> Self {
+        self.error = failure;
+        self
+    }
+
+    pub fn from_result(
+        result: std::result::Result<Vec<T>, String>,
+        rowid_fn: fn(&T, usize) -> i64,
+    ) -> Self {
+        match result {
+            Ok(rows) => Self::new(rows, rowid_fn),
+            Err(message) => Self::failed(message, rowid_fn),
+        }
+    }
 }
 
 impl<T> Generator<T> for VecGen<T> {
     fn next(&mut self) -> libxsql::Result<bool> {
+        if let Some(message) = self.error.take() {
+            return Err(libxsql::Error::Message(message));
+        }
         let next = self.pos.map_or(0, |p| p + 1);
         if next < self.rows.len() {
             self.pos = Some(next);
@@ -125,6 +161,64 @@ impl<T> Generator<T> for VecGen<T> {
     }
 }
 
+pub type PageFetch<T> = Box<dyn FnMut() -> std::result::Result<Option<Vec<T>>, String>>;
+
+pub struct PagedGen<T> {
+    fetch: PageFetch<T>,
+    rows: Vec<T>,
+    pos: Option<usize>,
+    read: i64,
+    done: bool,
+}
+
+impl<T> PagedGen<T> {
+    pub fn new(fetch: PageFetch<T>) -> Self {
+        Self {
+            fetch,
+            rows: Vec::new(),
+            pos: None,
+            read: 0,
+            done: false,
+        }
+    }
+}
+
+impl<T> Generator<T> for PagedGen<T> {
+    fn next(&mut self) -> libxsql::Result<bool> {
+        loop {
+            let next = self.pos.map_or(0, |p| p + 1);
+            if next < self.rows.len() {
+                self.pos = Some(next);
+                self.read += 1;
+                return Ok(true);
+            }
+            if self.done {
+                self.pos = None;
+                return Ok(false);
+            }
+            match (self.fetch)() {
+                Ok(Some(rows)) => {
+                    self.rows = rows;
+                    self.pos = None;
+                }
+                Ok(None) => self.done = true,
+                Err(message) => {
+                    self.done = true;
+                    return Err(libxsql::Error::Message(message));
+                }
+            }
+        }
+    }
+
+    fn current(&self) -> &T {
+        &self.rows[self.pos.expect("current called on valid cursor")]
+    }
+
+    fn rowid(&self) -> i64 {
+        self.read
+    }
+}
+
 pub fn register_all(
     db: &mut Database,
     ctx: Rc<ZwordContext>,
@@ -142,6 +236,7 @@ pub fn register_all(
     search::register(db, Rc::clone(&ctx))?;
     patches::register(db, Rc::clone(&ctx))?;
     dataflow::register(db, Rc::clone(&ctx))?;
+    emulation::register(db, Rc::clone(&ctx))?;
     oo::register(db, Rc::clone(&ctx))?;
     bindiff::register(db, ctx)?;
     Ok(())

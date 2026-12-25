@@ -23,6 +23,9 @@ pub fn render_result(res: &ScriptResult, format: OutputFormat) -> Result<String>
         OutputFormat::Jsonl => Ok(script_result_to_jsonl(res)),
         OutputFormat::Table => {
             let mut out = String::new();
+            if !res.parse_error.is_empty() {
+                out.push_str(&format!("Error: {}\n", res.parse_error));
+            }
             for stmt in &res.results {
                 if let Some(err) = &stmt.error {
                     out.push_str(&format!("Error: {err}\n"));
@@ -106,7 +109,7 @@ fn handle_dot_command(
             println!(
                 "Dot-commands:\n\
   .tables              List all virtual tables and views\n\
-  .schema [name]       Show CREATE TABLE/VIEW SQL\n\
+  .schema [name]       Show each table's and view's columns\n\
   .format <fmt>        Set output format (table|csv|tsv|json|jsonl)\n\
   .info                Show binary metadata\n\
   .quit                Exit REPL"
@@ -116,25 +119,26 @@ fn handle_dot_command(
             let res = engine.execute_script(
                 "SELECT type, name FROM sqlite_master WHERE type IN ('table','view') ORDER BY type, name;",
             )?;
-            print!("{}", render_result(&res, OutputFormat::Table)?);
+            print!("{}", render_result(&res, *format)?);
         }
         ".schema" => {
-            let sql = match parts.next() {
-                Some(name) => format!(
-                    "SELECT sql FROM sqlite_master WHERE name = '{}' AND sql IS NOT NULL;",
-                    name.replace('\'', "''")
-                ),
-                None => {
-                    "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name;"
-                        .to_owned()
-                }
+            let filter = match parts.next() {
+                Some(name) => format!("AND m.name = '{}'", name.replace('\'', "''")),
+                None => String::new(),
             };
+            let sql = format!(
+                "SELECT m.type, m.name, \
+                 group_concat(x.name || CASE WHEN x.hidden THEN ' (hidden)' ELSE '' END, ', ') AS columns \
+                 FROM sqlite_master m, pragma_table_xinfo(m.name) x \
+                 WHERE m.type IN ('table','view') {filter} \
+                 GROUP BY m.type, m.name ORDER BY m.type, m.name;"
+            );
             let res = engine.execute_script(&sql)?;
-            print!("{}", render_result(&res, OutputFormat::Table)?);
+            print!("{}", render_result(&res, *format)?);
         }
         ".info" => {
             let res = engine.execute_script("SELECT key, value FROM binary;")?;
-            print!("{}", render_result(&res, OutputFormat::Table)?);
+            print!("{}", render_result(&res, *format)?);
         }
         ".format" => match parts.next() {
             Some(f) => match OutputFormat::parse(f) {
@@ -144,7 +148,7 @@ fn handle_dot_command(
                 }
                 Err(e) => eprintln!("{e}"),
             },
-            None => println!("Current format: {format:?}"),
+            None => println!("Current format: {}", format!("{format:?}").to_lowercase()),
         },
         other => eprintln!("Unknown dot-command `{other}` (try .help)"),
     }

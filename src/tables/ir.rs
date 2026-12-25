@@ -7,11 +7,11 @@
 use std::rc::Rc;
 
 use anyhow::Result;
-use libxsql::{Database, Generator, generator_table, set_vtab_error};
+use libxsql::{Database, Generator, generator_table};
 use zword::ssa::{DefinitionOrigin, Variable};
 
 use crate::context::ZwordContext;
-use crate::tables::VecGen;
+use crate::tables::{VecGen, read_failure};
 
 #[derive(Clone)]
 struct IrRow {
@@ -50,18 +50,15 @@ struct SsaPhiRow {
     input_def_id: i64,
 }
 
-fn format_ssa_var(var: &Variable) -> String {
-    serde_json::to_value(var)
-        .ok()
-        .map(|v| {
-            let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("var");
-            if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
-                format!("{kind}:{name}")
-            } else {
-                kind.to_owned()
-            }
-        })
-        .unwrap_or_else(|| format!("{var:?}"))
+pub(crate) fn format_ssa_var(var: &Variable) -> String {
+    match var {
+        Variable::Register { root } => root.clone(),
+        Variable::SegmentBase { segment } => format!("segment:{segment}"),
+        Variable::Flags => "flags".to_owned(),
+        Variable::Nzcv => "nzcv".to_owned(),
+        Variable::Memory => "memory".to_owned(),
+        Variable::DirectionFlag => "direction_flag".to_owned(),
+    }
 }
 
 fn effect_op_name(effect_val: &serde_json::Value) -> String {
@@ -99,6 +96,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let func_addr = args[0].as_i64() as u64;
                     let mut rows = Vec::new();
                     match c.pipeline_func(func_addr) {
@@ -142,9 +140,10 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                                 }
                             }
                         }
-                        Err(e) => set_vtab_error(e.to_string()),
+                        Err(e) => failure = read_failure(&e),
                     }
-                    Box::new(VecGen::new(rows, |_, i| i as i64 + 1)) as Box<dyn Generator<IrRow>>
+                    Box::new(VecGen::new(rows, |_, i| i as i64 + 1).or_fail(failure))
+                        as Box<dyn Generator<IrRow>>
                 }
             },
             40.0,
@@ -174,6 +173,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let func_addr = args[0].as_i64() as u64;
                     let mut rows = Vec::new();
                     match c.ssa_func(func_addr) {
@@ -252,9 +252,10 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                                 }
                             }
                         }
-                        Err(e) => set_vtab_error(e.to_string()),
+                        Err(e) => failure = read_failure(&e),
                     }
-                    Box::new(VecGen::new(rows, |_, i| i as i64 + 1)) as Box<dyn Generator<SsaRow>>
+                    Box::new(VecGen::new(rows, |_, i| i as i64 + 1).or_fail(failure))
+                        as Box<dyn Generator<SsaRow>>
                 }
             },
             50.0,
@@ -281,6 +282,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let func_addr = args[0].as_i64() as u64;
                     let mut rows = Vec::new();
                     match c.ssa_func(func_addr) {
@@ -301,9 +303,9 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                                 }
                             }
                         }
-                        Err(e) => set_vtab_error(e.to_string()),
+                        Err(e) => failure = read_failure(&e),
                     }
-                    Box::new(VecGen::new(rows, |_, i| i as i64 + 1))
+                    Box::new(VecGen::new(rows, |_, i| i as i64 + 1).or_fail(failure))
                         as Box<dyn Generator<SsaPhiRow>>
                 }
             },

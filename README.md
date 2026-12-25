@@ -2,12 +2,12 @@
 
 **Live SQL over compiled binaries for any AI agent or script, with no external reverse-engineering tool installed.**
 
-`zwordsql` is a SQL interface to the pure-Rust [Zword](https://zword.to/) reverse engineering engine, built on [libxsql-rs](https://github.com/0xeb/libxsql-rs). Zword and SQLite run in-process in one standalone executable that exposes **68 virtual tables**, **31 views**, and **20 scalar functions**: disassembly, CFG and graph analysis, lifted IR, SSA, HIR, typed C pseudocode with byte provenance, cross-caller dataflow, C++/ObjC/Swift/Go/Mach-O metadata, types, search, patching, emulation, and binary diffing.
+`zwordsql` is a SQL interface to the pure-Rust [Zword](https://zword.to/) reverse engineering engine, built on [libxsql-rs](https://github.com/0xeb/libxsql-rs). Zword and SQLite run in-process in one standalone executable that exposes **71 virtual tables**, **31 views**, and **20 scalar functions**: disassembly, CFG and graph analysis, lifted IR, SSA, HIR, typed C pseudocode with byte provenance, cross-caller dataflow, C++/ObjC/Swift/Go/Mach-O metadata, types, search, patching, emulation, and binary diffing.
 
 - **No dependencies.** No IDA Pro, Binary Ninja, Ghidra/JVM, or Python. One Rust binary.
 - **Fast.** Opens and indexes `ntdll.dll` in about 0.5 s the first time, about 16 ms after that.
 - **Full decompiler pipeline in SQL.** `instructions`, `ir`, `ssa`, `hir`, `pseudocode`, `func_summaries`, and more, with original addresses and bytes.
-- **Writes are saved immediately.** Renames, comments, bookmarks, types, and patches go straight into Zword's `--store` and survive restarts.
+- **Writes are saved immediately.** Renames of functions and globals, comments, bookmarks, types, and patches go straight into Zword's `--store` and survive restarts.
 - **Always current.** Every query asks Zword, so edits made by `zword`, `zword-mcp`, `zword-gui`, or another `zwordsql` on the same `--store` show up on the next query.
 
 > **Why SQL?** One `JOIN` / `GROUP BY` / CTE replaces dozens of paginated RPC calls, and the same queries carry across the XSQL family (`idasql`, `bnsql`, `ghidrasql`, `pdbsql`, `zwordsql`).
@@ -102,15 +102,16 @@ ORDER BY step;
 
 -- One function's summary and IR opcode mix
 SELECT status, convention, param_count, call_count, if_count, loop_count
-FROM func_summaries WHERE func_addr = 0x180009b70;
+FROM func_summaries WHERE func_addr = 0x14000ca10;
 
 SELECT op_name, COUNT(*) AS cnt
-FROM ir WHERE func_addr = 0x180009b70
+FROM ir WHERE func_addr = 0x14000ca10
 GROUP BY op_name ORDER BY cnt DESC;
 
 -- Define a struct and annotate (saved to --store immediately)
 SELECT parse_decls('struct PacketHdr { uint32_t magic; uint16_t flags; uint16_t len; };');
 UPDATE funcs SET name = 'parse_packet' WHERE addr = 0x14000ca10;
+INSERT INTO names(addr, name) VALUES (0x140029000, 'g_config');
 INSERT INTO comments(addr, comment, kind) VALUES (0x14000ca10, 'Validates PacketHdr', 'function_comment');
 INSERT INTO bookmarks(addr, description) VALUES (0x14000ca10, 'Packet parser entry');
 ```
@@ -121,27 +122,30 @@ INSERT INTO bookmarks(addr, description) VALUES (0x14000ca10, 'Packet parser ent
 
 `zwordsql` keeps everything in Zword's content-addressed store directory (default `.zword-store` in the current directory). There is no separate save step.
 
-- Every write (`funcs.name`, `INSERT INTO funcs`, `comments`, `bookmarks`, `decomp_lvars`, `parse_decls()`/`types`, `patches`) is committed immediately as a new revision; see `SELECT * FROM annotations_history`.
+- Every write (`funcs.name`, `INSERT INTO funcs`, `names`, `comments`, `bookmarks`, `decomp_lvars`, `parse_decls()`/`types`, `patches`) is committed immediately as a new revision; `annotations` lists every saved entry; see `SELECT * FROM annotations_history`.
 - Reopening the same binary with the same store takes about 15–20 ms, with indexes and annotations intact.
 - `zword`, `zword-mcp`, `zword-gui`, and `zwordsql` share the store format and can use the same store at the same time. `zwordsql` asks Zword on every query, so it sees their edits right away.
 - Move annotations between stores with `--export-annotations <file>` and `--import-annotations <file> [--replace]`.
+- A name, comment or bookmark for an address outside the binary is refused, so a mistyped address is not saved.
 
 ---
 
 ## SQL Surface
 
-### Tables (68)
+Per-address tables (`blocks`, `pseudocode`, `value_origin`, `bytes`, ...) give no rows for an address with nothing there (data, or outside the binary), as a `WHERE` that matches nothing does, so joins over many addresses keep going. A malformed request (an unknown `what`, options that are not JSON) or a failure inside Zword is an error.
+
+### Tables (71)
 
 | Area | Tables |
 |---|---|
-| Metadata | `binary`, `runtime_settings`, `sql_capabilities`, `untrusted_text`, `annotations_history`, `sweep_results`, `unexplored_ranges` |
+| Metadata | `binary`, `runtime_settings`, `sql_capabilities`, `untrusted_text`, `annotations`, `annotations_history`, `coverage`, `unexplored_ranges` |
 | Memory | `segments`, `strings`, `bytes` (`WHERE start_addr = ? AND n = ?`) |
-| Symbols & resources | `names`, `symbols`, `entries`, `exports`, `imports`, `pe_resources`, `comments` (rw), `bookmarks` (rw), `signatures` |
+| Symbols & resources | `names` (rw), `symbols`, `entries`, `exports`, `imports`, `pe_resources`, `comments` (rw), `bookmarks` (rw), `signatures` |
 | Code, CFG & graph | `funcs` (rw, insertable), `blocks`, `cfg_edges`, `dominators`, `post_dominators`, `loops`, `disasm_loops`, `scc`, `disasm_calls`, `switch_tables`, `instructions`, `instruction_operands`, `xrefs`, `data_refs`, `call_graph`, `shortest_path` |
 | Decompiler | `ir`, `ssa`, `ssa_phis`, `hir`, `hir_calls`, `hir_call_args`, `pseudocode`, `decomp_lvars` (rw), `decomp_diagnostics`, `func_summaries` |
-| Types & patching | `types` (rw), `types_members`, `types_enum_values`, `types_func_args`, `applied_types`, `patches` (rw) |
+| Types & patching | `types` (rw), `types_members`, `types_enum_values`, `types_func_args`, `applied_types`, `patches` (rw), `patch_preview` |
 | Search | `byte_search`, `insn_search`, `const_search`, `grep` |
-| Dataflow, OO & diff | `caller_args`, `value_origin`, `value_uses`, `cpp_classes`, `cpp_bases`, `cpp_vtables`, `cpp_vtable_slots`, `objc_classes`, `objc_methods`, `swift_types`, `go_funcs`, `macho_fixups`, `diff_funcs` |
+| Dataflow, OO & diff | `caller_args`, `value_origin`, `value_uses`, `emulation`, `cpp_classes`, `cpp_bases`, `cpp_vtables`, `cpp_vtable_slots`, `objc_classes`, `objc_methods`, `swift_types`, `go_funcs`, `macho_fixups`, `diff_funcs` |
 
 ### Views (31)
 
@@ -153,7 +157,7 @@ INSERT INTO bookmarks(addr, description) VALUES (0x14000ca10, 'Packet parser ent
 
 ### Scalar functions (20)
 
-`hex(a)`, `name_at(a)`, `func_at(a)`, `func_start(a)`, `func_contains(fa, a)`, `disasm(a)`, `disasm_range(a, n)`, `disasm_func(fa)`, `decompile(a)`, `xrefs_to(a)`, `xrefs_from(fa)`, `gen_cfg_dot(fa)`, `resolve_data(a)`, `parse_decls(c)`, `apply_signatures()`, `assemble(asm, a)`, `emulate(a, opts_json)`, `text_risk(text)`, `export_annotations()`, `sweep(max_candidates)`
+`hex(a)`, `name_at(a)`, `func_at(a)`, `func_start(a)`, `func_contains(fa, a)`, `disasm(a)`, `disasm_range(a, n)`, `disasm_func(fa)`, `decompile(a)`, `xrefs_to(a)`, `xrefs_from(fa)`, `gen_cfg_dot(fa)`, `resolve_data(a)`, `parse_decls(c)`, `apply_signatures()`, `apply_type(a, var, type [, name])`, `assemble(asm, a)`, `text_risk(text)`, `export_annotations()`, `sweep(max_candidates)`
 
 ---
 
@@ -168,9 +172,10 @@ Usage:
 Options:
   -s <file>                    Binary to analyze (PE, ELF, Mach-O, firmware, etc.)
   --image <sel>                Select embedded image: slice:N, fileset:N, dyld:N
+                               or a firmware view: firmware[:arch=,base=,entry=,vectors,abi=,child=]
   --diff <old_binary>          Attach an older build to populate diff_funcs
   --store <dir>                Zword artifact store directory (default: .zword-store)
-  --sweep [N]                  Warm a native sweep slice (default N=1024) before querying
+  --sweep [N]                  Sweep N candidates (default 1024) before querying
   --connect <host:port>        Connect to a running zwordsql --http server
   -q, -c <sql>                 Execute SQL query or semicolon-separated script
   -f <file>                    Execute SQL script from file
@@ -191,12 +196,18 @@ Options:
   -h, --help                   Show this help
 ```
 
+- A statement that fails makes the run exit 1 (after every statement's output), also with
+  `--connect`.
+- With `--http`, `--sweep`, `--import-annotations`, `--export-annotations` and `--write-patched` run
+  first, then the server starts; `-q`, `-f` and `-i` are for the one-shot and REPL modes.
+- JSON and JSONL output carry every cell as text (or `null`), as every xsql tool does.
+
 </details>
 
 ---
 
 ## Links
 
-- [zwordsql-skills](https://github.com/0xeb/zwordsql-skills): 15 skills for Claude Code, GitHub Copilot CLI, and Codex (`connect`, `disassembly`, `data`, `grep`, `xrefs`, `decompiler`, `dataflow`, `oo-metadata`, `annotations`, `types`, `patching`, `bindiff`, `functions`, `analysis`, `re-source`)
+- [zwordsql-skills](https://github.com/0xeb/zwordsql-skills): 16 skills for Claude Code, GitHub Copilot CLI, and Codex (`connect`, `disassembly`, `data`, `grep`, `xrefs`, `decompiler`, `dataflow`, `emulation`, `oo-metadata`, `annotations`, `types`, `patching`, `bindiff`, `functions`, `analysis`, `re-source`)
 - [Zword](https://zword.to/) (`github.com/sai2fast/zword`, Apache-2.0): the embedded engine
 - [libxsql-rs](https://github.com/0xeb/libxsql-rs): Rust SQLite virtual-table and thinclient framework

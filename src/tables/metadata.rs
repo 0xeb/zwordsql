@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use libxsql::runtime_settings::{RuntimeSettingsCore, define_runtime_settings_table};
-use libxsql::{Database, SqlCapability, cached_table, define_sql_capabilities};
+use libxsql::{ColumnType, Database, SqlCapability, cached_table, define_sql_capabilities};
 use zword::annotations;
+use zword::onecall;
 
 use crate::context::ZwordContext;
 
@@ -41,6 +42,18 @@ struct AnnotHistoryRow {
 }
 
 #[derive(Clone)]
+struct AnnotationRow {
+    kind: String,
+    key: String,
+    addr: Option<i64>,
+    value: String,
+    by: String,
+    author: String,
+    revision: i64,
+    timestamp_ms: i64,
+}
+
+#[derive(Clone)]
 struct UnexploredRangeRow {
     segment: String,
     start_addr: i64,
@@ -49,7 +62,7 @@ struct UnexploredRangeRow {
 }
 
 #[derive(Clone)]
-struct SweepStatusRow {
+struct CoverageRow {
     key: String,
     value: String,
 }
@@ -156,7 +169,7 @@ pub fn register(
         cap(
             "annotations",
             true,
-            "zword atomic revisioned annotations (funcs.name, comments, bookmarks, decomp_lvars, types)",
+            "zword atomic revisioned annotations (funcs.name, names, comments, bookmarks, decomp_lvars, types); all saved entries in annotations",
         ),
         cap(
             "bindiff",
@@ -176,7 +189,7 @@ pub fn register(
         cap(
             "emulation",
             true,
-            "bounded CPU emulation via emulate(addr, args_json)",
+            "bounded CPU emulation via the emulation table",
         ),
         cap(
             "graph_analysis",
@@ -206,7 +219,7 @@ pub fn register(
         cap(
             "patching",
             true,
-            "writable patches table, assemble() UDF, --write-patched CLI",
+            "writable patches table, patch_preview, assemble() UDF, --write-patched CLI",
         ),
         cap(
             "search",
@@ -325,6 +338,54 @@ pub fn register(
         .build()?;
     db.register_and_create_cached_table(&hist_def)?;
 
+    let annots_def = cached_table::<AnnotationRow>("annotations")
+        .no_shared_cache()
+        .cache_builder({
+            let c = Rc::clone(&ctx);
+            move |cache| {
+                let Some(set) = c.load_annotations() else {
+                    return;
+                };
+                for (kind, key, entry) in set.iter() {
+                    let addr = annotations::parse_address_key(key)
+                        .or_else(|| {
+                            key.split_once('/')
+                                .and_then(|(f, _)| annotations::parse_address_key(f))
+                        })
+                        .or_else(|| {
+                            key.strip_prefix("bookmark_")
+                                .and_then(annotations::parse_address_key)
+                        });
+                    cache.push(AnnotationRow {
+                        kind: kind.to_owned(),
+                        key: key.to_owned(),
+                        addr: addr.map(|a| a as i64),
+                        value: entry
+                            .value
+                            .as_str()
+                            .map_or_else(|| entry.value.to_string(), str::to_owned),
+                        by: entry.by.as_str().to_owned(),
+                        author: entry.author.clone().unwrap_or_default(),
+                        revision: entry.revision as i64,
+                        timestamp_ms: entry.time_ms as i64,
+                    });
+                }
+            }
+        })
+        .column_text("kind", |r| r.kind.clone())
+        .column_text("key", |r| r.key.clone())
+        .column("addr", ColumnType::Integer, |ctx, r| match r.addr {
+            Some(a) => ctx.result_i64(a),
+            None => ctx.result_null(),
+        })
+        .column_text("value", |r| r.value.clone())
+        .column_text("by", |r| r.by.clone())
+        .column_text("author", |r| r.author.clone())
+        .column_i64("revision", |r| r.revision)
+        .column_i64("timestamp_ms", |r| r.timestamp_ms)
+        .build()?;
+    db.register_and_create_cached_table(&annots_def)?;
+
     let unexp_def = cached_table::<UnexploredRangeRow>("unexplored_ranges")
         .no_shared_cache()
         .cache_builder({
@@ -388,7 +449,7 @@ pub fn register(
         .build()?;
     db.register_and_create_cached_table(&unexp_def)?;
 
-    let sw_def = cached_table::<SweepStatusRow>("sweep_results")
+    let sw_def = cached_table::<CoverageRow>("coverage")
         .no_shared_cache()
         .cache_builder({
             let c = Rc::clone(&ctx);
@@ -396,7 +457,7 @@ pub fn register(
                 if let Ok(idx) = c.ensure_fn_index() {
                     let h = &idx.header;
                     let mut push = |k: &str, v: String| {
-                        cache.push(SweepStatusRow {
+                        cache.push(CoverageRow {
                             key: k.to_owned(),
                             value: v,
                         });
@@ -422,13 +483,65 @@ pub fn register(
                             cov.declared_extent_bytes.to_string(),
                         );
                     }
+                    if let Ok(answer) = c.with_session(onecall::function_coverage) {
+                        let text = |v: &serde_json::Value| match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        if let Some(status) = answer.get("status") {
+                            push("coverage_status", text(status));
+                        }
+                        if let Some(message) = answer.get("message") {
+                            push("coverage_message", text(message));
+                        }
+                        let cov = &answer["coverage"];
+                        for key in [
+                            "attributed_percent",
+                            "unattributed_bytes",
+                            "inferred_only_bytes",
+                        ] {
+                            if let Some(v) = cov.get(key).filter(|v| !v.is_null()) {
+                                push(key, text(v));
+                            }
+                        }
+                        let completeness = &answer["index"]["completeness"];
+                        if let Some(state) = completeness["state"].as_str() {
+                            push("index_completeness", state.to_owned());
+                        }
+                        for bound in completeness["bounded_by"].as_array().into_iter().flatten() {
+                            let bound = text(bound);
+                            let value = match completeness["limits"].get(&bound) {
+                                Some(limit) => format!("{bound} (limit {})", text(limit)),
+                                None => bound,
+                            };
+                            push("bounded_by", value);
+                        }
+                        let reasons = completeness["reasons"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                        for reason in reasons {
+                            let what = reason["reason"].as_str().unwrap_or("reason");
+                            let detail = reason
+                                .get("warning")
+                                .or_else(|| reason.get("why"))
+                                .or_else(|| reason.get("message"))
+                                .map(text)
+                                .unwrap_or_else(|| reason.to_string());
+                            let value = match reason.get("bytes").and_then(|b| b.as_u64()) {
+                                Some(bytes) => format!("{what}: {detail} ({bytes} bytes)"),
+                                None => format!("{what}: {detail}"),
+                            };
+                            push("coverage_reason", value);
+                        }
+                    }
                 }
                 if let Ok(qr) = c.ensure_quick_refs() {
-                    cache.push(SweepStatusRow {
+                    cache.push(CoverageRow {
                         key: "quick_refs_status".to_owned(),
                         value: format!("{:?}", qr.header.status).to_lowercase(),
                     });
-                    cache.push(SweepStatusRow {
+                    cache.push(CoverageRow {
                         key: "quick_refs_count".to_owned(),
                         value: qr.len().to_string(),
                     });

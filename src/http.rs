@@ -30,8 +30,8 @@ Routes:
 
 Tables:
   Metadata & Provenance: binary, runtime_settings, sql_capabilities, untrusted_text,
-                         annotations_history, sweep_results, unexplored_ranges
-  Memory & Symbols:      segments, strings, bytes, names, symbols, entries, exports,
+                         annotations, annotations_history, coverage, unexplored_ranges
+  Memory & Symbols:      segments, strings, bytes, names (rw), symbols, entries, exports,
                          imports, pe_resources, comments (rw), bookmarks (rw), signatures
   Code, CFG & Graph:     funcs (rw), blocks, cfg_edges, dominators, post_dominators, loops,
                          scc, disasm_calls, disasm_loops, switch_tables, instructions,
@@ -39,15 +39,16 @@ Tables:
   Semantic / Decompiler: ir, ssa, ssa_phis, hir, hir_calls, hir_call_args, pseudocode,
                          decomp_lvars (rw), decomp_diagnostics, func_summaries
   Types, Search, Patch:  types (rw), types_members, types_enum_values, types_func_args,
-                         applied_types, byte_search, insn_search, const_search, grep, patches (rw)
-  Zword Superpowers:     caller_args, value_origin, value_uses, cpp_classes, cpp_bases,
-                         cpp_vtables, cpp_vtable_slots, objc_classes, objc_methods,
+                         applied_types, byte_search, insn_search, const_search, grep,
+                         patches (rw), patch_preview
+  Zword Superpowers:     caller_args, value_origin, value_uses, emulation, cpp_classes,
+                         cpp_bases, cpp_vtables, cpp_vtable_slots, objc_classes, objc_methods,
                          swift_types, go_funcs, macho_fixups, diff_funcs
 
 Views: callers, callees, string_refs, entities, disasm_v_*, hir_v_*, types_v_*, v_*
 UDFs:  hex, name_at, func_at, func_start, func_contains, disasm, disasm_range, disasm_func,
        decompile, xrefs_to, xrefs_from, gen_cfg_dot, resolve_data, parse_decls,
-       apply_signatures, assemble, emulate, text_risk, export_annotations, sweep";
+       apply_signatures, apply_type, assemble, text_risk, export_annotations, sweep";
 
 fn help_text() -> String {
     format!("zwordsql v{} {HELP_BODY}", env!("CARGO_PKG_VERSION"))
@@ -231,6 +232,11 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
         opts.diff_old,
     )?;
 
+    let auth = if opts.token.is_some() {
+        " -H \"X-XSQL-Token: <token>\""
+    } else {
+        ""
+    };
     let mut handle = start_http_server(
         opts.bind,
         opts.port,
@@ -246,10 +252,10 @@ pub fn serve(opts: ServeOptions) -> Result<()> {
             handle.url()
         );
         eprintln!(
-            "  curl -s {}/query --data-binary \"SELECT hex(addr), name, size FROM funcs LIMIT 10\"",
+            "  curl -s{auth} {}/query --data-binary \"SELECT hex(addr), name, size FROM funcs LIMIT 10\"",
             handle.url()
         );
-        eprintln!("  curl -s -X POST {}/shutdown", handle.url());
+        eprintln!("  curl -s{auth} -X POST {}/shutdown", handle.url());
     }
 
     handle.join()?;

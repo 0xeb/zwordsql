@@ -53,10 +53,6 @@ impl QueryEngine {
         &self.ctx
     }
 
-    pub fn db_mut(&mut self) -> &mut Database {
-        &mut self.db
-    }
-
     pub fn execute_script(&mut self, sql: &str) -> libxsql::Result<ScriptResult> {
         let snap = self.settings.snapshot();
         let options = ScriptOptions {

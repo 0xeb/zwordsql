@@ -8,11 +8,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use anyhow::Result;
-use libxsql::{Database, Generator, generator_table, set_vtab_error};
+use libxsql::{Database, Generator, generator_table};
 use zword::quick_refs::RefKind;
 
 use crate::context::ZwordContext;
-use crate::tables::VecGen;
+use crate::tables::{VecGen, read_failure};
 
 #[derive(Clone)]
 struct CallGraphRow {
@@ -113,6 +113,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let src = args[0].as_i64() as u64;
                     let dst = args[1].as_i64() as u64;
                     let mut rows = Vec::new();
@@ -163,9 +164,9 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                                 }
                             }
                         }
-                        Err(e) => set_vtab_error(e.to_string()),
+                        Err(e) => failure = read_failure(&e),
                     }
-                    Box::new(VecGen::new(rows, |r, _| i64::from(r.step)))
+                    Box::new(VecGen::new(rows, |r, _| i64::from(r.step)).or_fail(failure))
                         as Box<dyn Generator<ShortestPathRow>>
                 }
             },
@@ -183,6 +184,7 @@ fn walk_call_graph(
     root: u64,
     max_depth: i32,
 ) -> Box<dyn Generator<CallGraphRow>> {
+    let mut failure = None;
     let mut rows = Vec::new();
     match build_call_adj(ctx) {
         Ok(adj) => {
@@ -217,7 +219,7 @@ fn walk_call_graph(
                 }
             }
         }
-        Err(e) => set_vtab_error(e.to_string()),
+        Err(e) => failure = read_failure(&e),
     }
-    Box::new(VecGen::new(rows, |_, i| i as i64 + 1))
+    Box::new(VecGen::new(rows, |_, i| i as i64 + 1).or_fail(failure))
 }

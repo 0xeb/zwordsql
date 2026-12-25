@@ -85,7 +85,8 @@ pub fn create_helper_views(db: &mut Database) -> libxsql::Result<()> {
         CREATE VIEW IF NOT EXISTS disasm_v_calls_in_loops AS
         SELECT func_addr, block_addr, call_addr, callee_addr, callee_name, disasm, is_indirect
         FROM disasm_calls
-        WHERE in_loop = 1;
+        WHERE func_addr IN (SELECT addr FROM funcs)
+          AND (in_loop = 1);
 
         CREATE VIEW IF NOT EXISTS disasm_v_funcs_with_loops AS
         SELECT f.addr AS func_addr, f.name, COUNT(*) AS loop_count, SUM(l.block_count) AS total_loop_blocks
@@ -105,57 +106,68 @@ pub fn create_helper_views(db: &mut Database) -> libxsql::Result<()> {
         -- ================ HIR / Decompiler structural views (13) ============
         CREATE VIEW IF NOT EXISTS hir_v_calls AS
         SELECT func_addr, call_idx, call_addr, callee_addr, callee_name, kind, convention, arg_count, is_indirect, in_loop
-        FROM hir_calls;
+        FROM hir_calls
+        WHERE func_addr IN (SELECT addr FROM funcs);
 
         CREATE VIEW IF NOT EXISTS hir_v_indirect_calls AS
         SELECT func_addr, call_idx, call_addr, callee_addr, callee_name, kind, arg_count, in_loop
         FROM hir_calls
-        WHERE is_indirect = 1;
+        WHERE func_addr IN (SELECT addr FROM funcs)
+          AND (is_indirect = 1);
 
         CREATE VIEW IF NOT EXISTS hir_v_loops AS
         SELECT func_addr, node_id, depth, block_addr, op_name, text
         FROM hir
-        WHERE op_name IN ('while', 'do_while', 'loop');
+        WHERE func_addr IN (SELECT addr FROM funcs)
+          AND (op_name IN ('while', 'do_while', 'loop'));
 
         CREATE VIEW IF NOT EXISTS hir_v_ifs AS
         SELECT func_addr, node_id, depth, block_addr, in_loop, text
         FROM hir
-        WHERE op_name IN ('if', 'switch');
+        WHERE func_addr IN (SELECT addr FROM funcs)
+          AND (op_name IN ('if', 'switch'));
 
         CREATE VIEW IF NOT EXISTS hir_v_comparisons AS
         SELECT func_addr, node_id, block_addr, in_loop, text
         FROM hir
-        WHERE op_name = 'cmp';
+        WHERE func_addr IN (SELECT addr FROM funcs)
+          AND (op_name IN ('cmp', 'cond'));
 
         CREATE VIEW IF NOT EXISTS hir_v_assignments AS
         SELECT func_addr, node_id, depth, block_addr, in_loop, in_if, text
         FROM hir
-        WHERE op_name IN ('assign', 'store');
+        WHERE func_addr IN (SELECT addr FROM funcs)
+          AND (op_name IN ('assign', 'store'));
 
         CREATE VIEW IF NOT EXISTS hir_v_derefs AS
         SELECT func_addr, node_id, block_addr, op_name, in_loop, text
         FROM hir
-        WHERE op_name IN ('load', 'store');
+        WHERE func_addr IN (SELECT addr FROM funcs)
+          AND (op_name IN ('load', 'store'));
 
         CREATE VIEW IF NOT EXISTS hir_v_returns AS
         SELECT func_addr, node_id, depth, block_addr, in_loop, in_if, text
         FROM hir
-        WHERE op_name = 'return';
+        WHERE func_addr IN (SELECT addr FROM funcs)
+          AND (op_name = 'return');
 
         CREATE VIEW IF NOT EXISTS hir_v_signed_ops AS
         SELECT func_addr, node_id, block_addr, op_name, in_loop, text
         FROM hir
-        WHERE is_signed = 1;
+        WHERE func_addr IN (SELECT addr FROM funcs)
+          AND (is_signed = 1);
 
         CREATE VIEW IF NOT EXISTS hir_v_calls_in_ifs AS
         SELECT func_addr, node_id, depth, block_addr, target_addr, is_indirect, text
         FROM hir
-        WHERE op_name = 'call' AND in_if = 1;
+        WHERE func_addr IN (SELECT addr FROM funcs)
+          AND (op_name = 'call' AND in_if = 1);
 
         CREATE VIEW IF NOT EXISTS hir_v_calls_in_loops AS
         SELECT func_addr, call_idx, call_addr, callee_addr, callee_name, arg_count, is_indirect
         FROM hir_calls
-        WHERE in_loop = 1;
+        WHERE func_addr IN (SELECT addr FROM funcs)
+          AND (in_loop = 1);
 
         CREATE VIEW IF NOT EXISTS hir_v_call_chains AS
         SELECT
@@ -165,12 +177,14 @@ pub fn create_helper_views(db: &mut Database) -> libxsql::Result<()> {
             c2.callee_addr AS target_addr,
             c2.callee_name AS target_name
         FROM hir_calls c1
-        JOIN hir_calls c2 ON c2.func_addr = c1.callee_addr;
+        JOIN hir_calls c2 ON c2.func_addr = c1.callee_addr
+        WHERE c1.func_addr IN (SELECT addr FROM funcs);
 
         CREATE VIEW IF NOT EXISTS hir_v_leaf_funcs AS
         SELECT func_addr, name, convention, param_count, returns_kind
         FROM func_summaries
-        WHERE call_count = 0 AND tail_call_count = 0;
+        WHERE func_addr IN (SELECT addr FROM funcs)
+          AND (call_count = 0 AND tail_call_count = 0);
 
         -- ======================== Types views (6) ===========================
         CREATE VIEW IF NOT EXISTS types_v_structs AS
@@ -210,7 +224,8 @@ pub fn create_helper_views(db: &mut Database) -> libxsql::Result<()> {
             c.place,
             c.value_hex
         FROM const_search c
-        LEFT JOIN funcs f ON f.addr = c.func_addr;
+        LEFT JOIN funcs f ON f.addr = c.func_addr
+        WHERE c.query = '*' AND c.constant_name NOT LIKE 'magic\_%' ESCAPE '\';
 
         CREATE VIEW IF NOT EXISTS v_cpp_hierarchy AS
         SELECT
@@ -240,7 +255,8 @@ pub fn create_helper_views(db: &mut Database) -> libxsql::Result<()> {
         CREATE VIEW IF NOT EXISTS v_partial_decomp AS
         SELECT func_addr, name, status, boundary_confidence, unknown_count, goto_count
         FROM func_summaries
-        WHERE status != 'complete' OR unknown_count > 0;
+        WHERE func_addr IN (SELECT addr FROM funcs)
+          AND (status != 'complete' OR unknown_count > 0);
         "#,
     )
 }

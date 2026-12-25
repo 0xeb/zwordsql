@@ -8,7 +8,7 @@
 
 [package]
 name = "zwordsql"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 rust-version = "1.98"
 authors = ["Elias Bachaalany"]
@@ -20,7 +20,7 @@ publish = false
 
 [dependencies]
 anyhow = "1.0"
-libxsql = { git = "https://github.com/0xeb/libxsql-rs.git", rev = "81a8b058458a558ff3bbd8584f4db7ec24979989", features = ["bundled-sqlite", "serde", "thinclient"] }
+libxsql = { git = "https://github.com/0xeb/libxsql-rs.git", rev = "36ed3bde544c41c769d56c19c593bc40985c7c26", features = ["bundled-sqlite", "serde", "thinclient"] }
 serde_json = "1.0"
 zword = { path = "external/zword" }
 

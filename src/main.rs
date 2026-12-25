@@ -16,11 +16,8 @@ mod views;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use libxsql::OwnedValue;
-use zword::annotations::{self, Edit, tools as annot_tools};
-use zword::discovery::DiscoveryLimits;
+use zword::annotations::{self, tools as annot_tools};
 use zword::patch;
-use zword::sweep;
 
 use crate::cli::{OutputFormat, parse_args, print_usage};
 use crate::engine::QueryEngine;
@@ -88,23 +85,6 @@ fn run_bench(engine: &mut QueryEngine) -> Result<()> {
         println!("(elapsed: {ms} ms)\n");
     }
 
-    if let Some(entry) = engine.context().image.info.entry {
-        let o1 = engine.db_mut().query_with_params(
-            "UPDATE funcs SET name = ?1 WHERE addr = ?2",
-            &[
-                OwnedValue::Text("bench_renamed_entry".to_owned()),
-                OwnedValue::Integer(entry as i64),
-            ],
-            libxsql::QueryOptions::default(),
-        );
-        if let Some(err) = o1.error {
-            bail!("UPDATE funcs failed: {err}");
-        }
-        let key = annotations::address_key(entry);
-        let _ = engine
-            .context()
-            .apply_annotation(&[Edit::remove(annotations::FUNCTION_NAME, &key)]);
-    }
     Ok(())
 }
 
@@ -133,16 +113,36 @@ fn main() -> Result<()> {
             bail!("--connect requires -q <sql> or -f <file>");
         };
         let body = http::remote_query(endpoint, opts.token.clone(), &sql)?;
-        println!("{body}");
-        return Ok(());
+        let res = libxsql::json_to_script_result(&body);
+        print!("{}", render_result(&res, opts.format)?);
+        return script_exit(&res);
     }
 
-    let Some(source) = opts.source else {
+    let Some(source) = opts.source.clone() else {
         print_usage();
         bail!("missing binary path (use -s <file>)");
     };
 
     if let Some(port) = opts.http_port {
+        if opts.query.is_some() || opts.file.is_some() || opts.interactive {
+            bail!("--http serves queries; it does not take -q, -f or -i");
+        }
+        if opts.export_path.is_some() || opts.bench {
+            bail!("--http does not combine with --export or --bench");
+        }
+        if opts.sweep_limit.is_some()
+            || opts.import_annotations.is_some()
+            || opts.export_annotations.is_some()
+            || opts.write_patched.is_some()
+        {
+            let engine = QueryEngine::open(
+                &source,
+                &opts.store,
+                opts.image_selector.as_deref(),
+                opts.diff_old.as_deref(),
+            )?;
+            open_time_steps(&engine, &opts)?;
+        }
         return http::serve(ServeOptions {
             binary_path: source,
             store_root: opts.store,
@@ -171,25 +171,67 @@ fn main() -> Result<()> {
         );
     }
 
+    open_time_steps(&engine, &opts)?;
+    let only_steps = opts.query.is_none() && opts.file.is_none() && !opts.interactive;
+    if only_steps && (opts.export_annotations.is_some() || opts.write_patched.is_some()) {
+        return Ok(());
+    }
+
+    if let Some(export_path) = &opts.export_path {
+        engine.export_sql(&opts.export_tables, export_path)?;
+        if !opts.quiet {
+            eprintln!("Exported SQL snapshot to {}", export_path.display());
+        }
+        return Ok(());
+    }
+
+    if opts.bench {
+        return run_bench(&mut engine);
+    }
+
+    let mut failed = false;
+    if let Some(sql) = &opts.query {
+        let res = engine.execute_script(sql)?;
+        print!("{}", render_result(&res, opts.format)?);
+        failed |= !res.success;
+    }
+
+    if let Some(file) = &opts.file {
+        let sql = std::fs::read_to_string(file)?;
+        let res = engine.execute_script(&sql)?;
+        print!("{}", render_result(&res, opts.format)?);
+        failed |= !res.success;
+    }
+
+    if opts.interactive
+        || (opts.query.is_none()
+            && opts.file.is_none()
+            && opts.import_annotations.is_none()
+            && opts.sweep_limit.is_none())
+    {
+        repl::run_repl(&mut engine, opts.format)?;
+    }
+
+    if failed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn script_exit(res: &libxsql::ScriptResult) -> Result<()> {
+    if !res.success {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn open_time_steps(engine: &QueryEngine, opts: &cli::CliOptions) -> Result<()> {
     if let Some(limit) = opts.sweep_limit {
-        let ctx = engine.context();
-        let prep = sweep::prepare_sweep_with_snapshot(
-            &ctx.store_root,
-            &ctx.binary_id,
-            DiscoveryLimits::default(),
-            &ctx.snapshot,
-        )?;
-        let prog = sweep::run_sweep_slice_with_snapshot(
-            &ctx.store_root,
-            &ctx.binary_id,
-            &prep.sweep_id,
-            limit,
-            &ctx.snapshot,
-        )?;
+        let prog = engine.context().sweep(limit)?;
         if !opts.quiet {
             eprintln!(
                 "Sweep {}: {}/{} candidates processed",
-                prep.sweep_id,
+                prog.sweep_id,
                 prog.candidate_count.saturating_sub(prog.pending),
                 prog.candidate_count
             );
@@ -212,6 +254,9 @@ fn main() -> Result<()> {
             true,
             &writer,
         )?;
+        if let Some(message) = context::zword_refusal(&res) {
+            bail!("--import-annotations: {message}");
+        }
         if !opts.quiet {
             eprintln!("Imported annotations: {res}");
         }
@@ -229,9 +274,6 @@ fn main() -> Result<()> {
                 "Exported {count} annotation(s) (rev {rev}) to {}",
                 export_path.display()
             );
-        }
-        if opts.query.is_none() && opts.file.is_none() && !opts.interactive {
-            return Ok(());
         }
     }
 
@@ -254,42 +296,6 @@ fn main() -> Result<()> {
                 out_path.display()
             );
         }
-        if opts.query.is_none() && opts.file.is_none() && !opts.interactive {
-            return Ok(());
-        }
     }
-
-    if let Some(export_path) = &opts.export_path {
-        engine.export_sql(&opts.export_tables, export_path)?;
-        if !opts.quiet {
-            eprintln!("Exported SQL snapshot to {}", export_path.display());
-        }
-        return Ok(());
-    }
-
-    if opts.bench {
-        return run_bench(&mut engine);
-    }
-
-    if let Some(sql) = &opts.query {
-        let res = engine.execute_script(sql)?;
-        print!("{}", render_result(&res, opts.format)?);
-    }
-
-    if let Some(file) = &opts.file {
-        let sql = std::fs::read_to_string(file)?;
-        let res = engine.execute_script(&sql)?;
-        print!("{}", render_result(&res, opts.format)?);
-    }
-
-    if opts.interactive
-        || (opts.query.is_none()
-            && opts.file.is_none()
-            && opts.import_annotations.is_none()
-            && opts.sweep_limit.is_none())
-    {
-        repl::run_repl(&mut engine, opts.format)?;
-    }
-
     Ok(())
 }

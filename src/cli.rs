@@ -96,9 +96,10 @@ Usage:\n\
 Options:\n\
   -s <file>                    Binary to analyze (PE, ELF, Mach-O, firmware, etc.)\n\
   --image <sel>                Select embedded image: slice:N, fileset:N, dyld:N\n\
+                               or a firmware view: firmware[:arch=,base=,entry=,vectors,abi=,child=]\n\
   --diff <old_binary>          Attach an older build to populate diff_funcs\n\
   --store <dir>                Zword artifact store directory (default: .zword-store)\n\
-  --sweep [N]                  Warm a native sweep slice (default N=1024) before querying\n\
+  --sweep [N]                  Sweep N candidates (default 1024) before querying\n\
   --connect <host:port>        Connect to a running zwordsql --http server\n\
   -q, -c <sql>                 Execute SQL query or semicolon-separated script\n\
   -f <file>                    Execute SQL script from file\n\
@@ -116,7 +117,10 @@ Options:\n\
   --bench                      Run built-in benchmark queries\n\
   --quiet                      Suppress status banners\n\
   --version                    Show version\n\
-  -h, --help                   Show this help",
+  -h, --help                   Show this help\n\
+\n\
+A failed statement makes the run exit 1. With --http, --sweep and the annotation and\n\
+patch options run first, then the server starts.",
         env!("CARGO_PKG_VERSION")
     );
 }

@@ -1079,12 +1079,11 @@ dependencies = [
 
 [[package]]
 name = "libxsql"
-version = "0.0.5"
-source = "git+https://github.com/0xeb/libxsql-rs.git?rev=81a8b058458a558ff3bbd8584f4db7ec24979989#81a8b058458a558ff3bbd8584f4db7ec24979989"
+version = "0.0.8"
+source = "git+https://github.com/0xeb/libxsql-rs.git?rev=36ed3bde544c41c769d56c19c593bc40985c7c26#36ed3bde544c41c769d56c19c593bc40985c7c26"
 dependencies = [
  "flate2",
  "libsqlite3-sys",
- "serde",
  "serde_json",
  "thiserror",
  "tiny_http",
@@ -2318,7 +2317,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zword"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2355,7 +2354,7 @@ dependencies = [
 
 [[package]]
 name = "zwordsql"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "libxsql",

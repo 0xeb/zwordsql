@@ -7,12 +7,12 @@
 use std::rc::Rc;
 
 use anyhow::Result;
-use libxsql::{Database, Generator, cached_table, generator_table, set_vtab_error};
+use libxsql::{ColumnType, Database, Generator, cached_table, generator_table, set_vtab_error};
 use zword::image::{MAX_MAPPED_BYTE_READ, Segment};
 use zword::strings::StringRow;
 
 use crate::context::ZwordContext;
-use crate::tables::VecGen;
+use crate::tables::{VecGen, read_failure};
 
 #[derive(Clone)]
 struct ByteRow {
@@ -74,7 +74,10 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             }
         })
         .rowid(|r| r.address.unwrap_or(r.file_offset) as i64)
-        .column_i64("addr", |r| r.address.unwrap_or(0) as i64)
+        .column("addr", ColumnType::Integer, |ctx, r| match r.address {
+            Some(a) => ctx.result_i64(a as i64),
+            None => ctx.result_null(),
+        })
         .column_i64("length", |r| r.byte_length as i64)
         .column_text("encoding", |r| format!("{:?}", r.encoding).to_lowercase())
         .column_text_nullable("section", |r| r.section.clone())
@@ -83,7 +86,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             format!("{:?}", r.confidence).to_lowercase()
         })
         .column_text("content", |r| r.text.clone())
-        .index_on("addr", |r| r.address.unwrap_or(0) as i64)
+        .index_on("addr", |r| r.address.map_or(i64::MIN, |a| a as i64))
         .build()?;
     db.register_and_create_cached_table(&strings_def)?;
 
@@ -102,8 +105,13 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
             {
                 let c = Rc::clone(&ctx);
                 move |args| {
+                    let mut failure = None;
                     let start = args[0].as_i64() as u64;
-                    let req = args[1].as_i64().max(0) as usize;
+                    let req = if c.has_bytes_at(start) {
+                        args[1].as_i64().max(0) as usize
+                    } else {
+                        0
+                    };
                     let mut rows = Vec::with_capacity(req.min(65_536));
                     let mut offset = 0usize;
                     while offset < req {
@@ -123,12 +131,13 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                             }
                             Ok(_) => break,
                             Err(e) => {
-                                set_vtab_error(e.to_string());
+                                failure = read_failure(&e);
                                 break;
                             }
                         }
                     }
-                    Box::new(VecGen::new(rows, |r, _| r.addr)) as Box<dyn Generator<ByteRow>>
+                    Box::new(VecGen::new(rows, |r, _| r.addr).or_fail(failure))
+                        as Box<dyn Generator<ByteRow>>
                 }
             },
             5.0,
