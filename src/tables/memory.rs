@@ -60,11 +60,11 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
         .no_shared_cache()
         .estimate_rows({
             let c = Rc::clone(&ctx);
-            move || c.ensure_strings().map_or(2000, |r| r.len())
+            move || c.strings_count().unwrap_or(2000)
         })
         .count({
             let c = Rc::clone(&ctx);
-            move || c.ensure_strings().map_or(0, |r| r.len())
+            move || c.strings_count().unwrap_or(0)
         })
         .cache_builder({
             let c = Rc::clone(&ctx);
@@ -73,7 +73,6 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 Err(e) => set_vtab_error(e.to_string()),
             }
         })
-        .rowid(|r| r.address.unwrap_or(r.file_offset) as i64)
         .column("addr", ColumnType::Integer, |ctx, r| match r.address {
             Some(a) => ctx.result_i64(a as i64),
             None => ctx.result_null(),

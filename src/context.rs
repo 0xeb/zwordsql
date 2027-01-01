@@ -26,12 +26,16 @@ use zword::quick_refs::{self, BuildOutcome, QuickRefs, Stored as RefStored};
 use zword::raw_firmware_cli::{self, FirmwareArgs, Operation as FirmwareOperation};
 use zword::ssa::{self, FunctionSsa};
 use zword::store;
-use zword::strings::{self, LoadedIndex as LoadedStrings, StringBuild, StringQuery, StringRow};
+use zword::strings::{
+    self, LoadedIndex as LoadedStrings, StringBuild, StringIndex, StringQuery, StringRow,
+};
 use zword::sweep::{self, SweepProgress};
 use zword::types::store as type_store;
 
 #[derive(Debug)]
 pub struct NothingAt(pub String);
+
+const ZWORD_MAX_STRING_FILTER: usize = 256;
 
 impl std::fmt::Display for NothingAt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -246,25 +250,87 @@ impl ZwordContext {
         ))
     }
 
-    pub fn ensure_strings(&self) -> Result<Rc<Vec<StringRow>>> {
-        let index_id = match strings::find_index(&self.store_root, &self.binary_id)? {
-            Some(idx) => idx.index_id,
-            None => match strings::build_with_snapshot(
+    fn ensure_string_index(&self) -> Result<StringIndex> {
+        if let Some(index) = strings::find_index(&self.store_root, &self.binary_id)? {
+            return Ok(index);
+        }
+        match strings::build_with_snapshot(&self.store_root, &self.binary_id, &self.snapshot)? {
+            StringBuild::Built(index) => Ok(index),
+            StringBuild::Unsupported(u) => {
+                Err(NothingAt(format!("strings unsupported: {}", u.message)).into())
+            }
+        }
+    }
+
+    pub fn strings_count(&self) -> Result<usize> {
+        Ok(self.ensure_string_index()?.metadata.coverage.strings)
+    }
+
+    pub fn strings_containing(&self, needle: &str) -> Result<Vec<StringRow>> {
+        const FILTERED_PAGES: usize = 8;
+        let folded = needle.to_lowercase();
+        let by_rule = |rows: &[StringRow]| -> Vec<StringRow> {
+            rows.iter()
+                .filter(|s| s.text.to_lowercase().contains(&folded))
+                .cloned()
+                .collect()
+        };
+        if needle.is_empty() || needle.len() > ZWORD_MAX_STRING_FILTER {
+            return Ok(by_rule(&self.ensure_strings()?));
+        }
+        let index = self.ensure_string_index()?;
+        let query = StringQuery {
+            contains: Some(needle.to_owned()),
+            ignore_case: true,
+            ..StringQuery::default()
+        };
+        let loaded: Option<LoadedStrings> =
+            strings::load(&self.store_root, &self.binary_id, &index.index_id)?;
+        let page_at = |offset: usize| match &loaded {
+            Some(loaded) => loaded.page(&query, offset, strings::MAX_STRING_PAGE),
+            None => strings::page(
                 &self.store_root,
                 &self.binary_id,
-                &self.snapshot,
-            )? {
-                StringBuild::Built(idx) => idx.index_id,
-                StringBuild::Unsupported(u) => bail!("strings unsupported: {}", u.message),
-            },
+                &index.index_id,
+                &query,
+                offset,
+                strings::MAX_STRING_PAGE,
+            ),
         };
-        let loaded: LoadedStrings = strings::load(&self.store_root, &self.binary_id, &index_id)?
-            .context("string index missing after build")?;
-        let mut all = Vec::new();
+        let first = page_at(0)?;
+        if first.total > FILTERED_PAGES * strings::MAX_STRING_PAGE {
+            return Ok(by_rule(&self.ensure_strings()?));
+        }
+        let mut found = Vec::with_capacity(first.total);
+        let mut next = first.next_offset;
+        found.extend(first.strings);
+        while let Some(offset) = next {
+            let page = page_at(offset)?;
+            found.extend(page.strings);
+            next = page.next_offset;
+        }
+        Ok(found)
+    }
+
+    pub fn ensure_strings(&self) -> Result<Rc<Vec<StringRow>>> {
+        let index = self.ensure_string_index()?;
         let query = StringQuery::default();
+        let mut all = Vec::with_capacity(index.metadata.coverage.strings);
         let mut offset = 0usize;
+        let loaded: Option<LoadedStrings> =
+            strings::load(&self.store_root, &self.binary_id, &index.index_id)?;
         loop {
-            let page = loaded.page(&query, offset, strings::MAX_STRING_PAGE)?;
+            let page = match &loaded {
+                Some(loaded) => loaded.page(&query, offset, strings::MAX_STRING_PAGE)?,
+                None => strings::page(
+                    &self.store_root,
+                    &self.binary_id,
+                    &index.index_id,
+                    &query,
+                    offset,
+                    strings::MAX_STRING_PAGE,
+                )?,
+            };
             all.extend(page.strings);
             match page.next_offset {
                 Some(next) => offset = next,
@@ -612,6 +678,29 @@ impl ZwordContext {
         }
     }
 
+    pub fn partial_reasons(&self, entry: u64) -> Result<serde_json::Value> {
+        self.require_code_at(entry)?;
+        let answer = self.with_session(|session| {
+            let opts = DecompileOptions {
+                offset: 0,
+                max_bytes: 4096,
+                with_evidence: false,
+                compact_evidence: false,
+                assume_entry: false,
+                tables_first: false,
+            };
+            let raw = onecall::decompile(session, &Subject::Address(entry), opts)?;
+            Ok(annotations::present::finish_in(
+                session,
+                raw,
+                Some(4096),
+                true,
+                |v| v,
+            ))
+        })?;
+        Ok(read_answer(answer)?["partial_reasons"].take())
+    }
+
     fn decompile_page(&self, entry: u64, offset: usize) -> Result<serde_json::Value> {
         self.with_session(|session| {
             let opts = DecompileOptions {
@@ -739,6 +828,8 @@ fn firmware_args(selector: &str) -> Result<Option<FirmwareArgs>> {
             ("arch", Some(v)) => args.arch = Some(v),
             ("base", Some(v)) => args.base = Some(v),
             ("entry", Some(v)) => args.entry.push(v),
+            ("map", Some(v)) => args.map.push(v),
+            ("code", Some(v)) => args.code.push(v),
             ("abi", Some(v)) => args.abi = Some(v),
             ("child", Some(v)) => {
                 args.child = Some(
@@ -748,7 +839,7 @@ fn firmware_args(selector: &str) -> Result<Option<FirmwareArgs>> {
             }
             ("vectors", None) => args.vectors = true,
             _ => bail!(
-                "unknown firmware option `{option}`: use arch=, base=, entry=, vectors, abi=, child="
+                "unknown firmware option `{option}`: use arch=, base=, entry=, map=, code=, vectors, abi=, child="
             ),
         }
     }

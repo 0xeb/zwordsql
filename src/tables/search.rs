@@ -7,7 +7,7 @@
 use std::rc::Rc;
 
 use anyhow::Result;
-use libxsql::{Database, Generator, generator_table};
+use libxsql::{Database, Generator, generator_table, set_vtab_error};
 use zword::annotations;
 use zword::onecall::Detail;
 use zword::search::{self, ByteSearch, CodeSource, ConstSearch, InsnSearch, Paging, Scope, known};
@@ -220,14 +220,14 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 let c = Rc::clone(&ctx);
                 move |args| {
                     let pattern = args[0].as_text();
-                    let needle = pattern.to_ascii_lowercase();
+                    let needle = pattern.to_lowercase();
                     let mut rows = Vec::new();
                     if let Ok(idx) = c.ensure_fn_index() {
                         let annots = c.load_annotations();
                         for i in 0..idx.len() {
                             let f = idx.function(i);
                             let name = c.display_func_name(&idx, annots.as_deref(), f.address);
-                            if name.to_ascii_lowercase().contains(&needle) {
+                            if name.to_lowercase().contains(&needle) {
                                 rows.push(GrepRow {
                                     pattern: pattern.clone(),
                                     entity_type: "func".to_owned(),
@@ -239,9 +239,8 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                         }
                         for i in 0..idx.name_count() {
                             let n = idx.name(i);
-                            if n.name.to_ascii_lowercase().contains(&needle)
-                                || n.detail
-                                    .is_some_and(|d| d.to_ascii_lowercase().contains(&needle))
+                            if n.name.to_lowercase().contains(&needle)
+                                || n.detail.is_some_and(|d| d.to_lowercase().contains(&needle))
                             {
                                 rows.push(GrepRow {
                                     pattern: pattern.clone(),
@@ -264,7 +263,7 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                             else {
                                 continue;
                             };
-                            if name.to_ascii_lowercase().contains(&needle) {
+                            if name.to_lowercase().contains(&needle) {
                                 rows.push(GrepRow {
                                     pattern: pattern.clone(),
                                     entity_type: "user_global".to_owned(),
@@ -275,16 +274,21 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                             }
                         }
                     }
-                    if let Ok(strs) = c.ensure_strings() {
-                        for s in strs.iter() {
-                            if s.text.to_ascii_lowercase().contains(&needle) {
+                    match c.strings_containing(&pattern) {
+                        Ok(strs) => {
+                            for s in strs {
                                 rows.push(GrepRow {
                                     pattern: pattern.clone(),
                                     entity_type: "string".to_owned(),
                                     addr: s.address.unwrap_or(0) as i64,
-                                    name: s.text.clone(),
-                                    detail: s.section.clone().unwrap_or_default(),
+                                    name: s.text,
+                                    detail: s.section.unwrap_or_default(),
                                 });
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(message) = read_failure(&e) {
+                                set_vtab_error(message);
                             }
                         }
                     }
@@ -301,8 +305,8 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                                     .as_str()
                                     .map(str::to_owned)
                                     .unwrap_or_else(|| entry.value.to_string());
-                                if k.to_ascii_lowercase().contains(&needle)
-                                    || text.to_ascii_lowercase().contains(&needle)
+                                if k.to_lowercase().contains(&needle)
+                                    || text.to_lowercase().contains(&needle)
                                 {
                                     rows.push(GrepRow {
                                         pattern: pattern.clone(),

@@ -37,7 +37,8 @@ Tables:
                          scc, disasm_calls, disasm_loops, switch_tables, instructions,
                          instruction_operands, xrefs, data_refs, call_graph, shortest_path
   Semantic / Decompiler: ir, ssa, ssa_phis, hir, hir_calls, hir_call_args, pseudocode,
-                         decomp_lvars (rw), decomp_diagnostics, func_summaries
+                         decomp_lvars (rw), decomp_diagnostics, decomp_partial_reasons,
+                         func_summaries
   Types, Search, Patch:  types (rw), types_members, types_enum_values, types_func_args,
                          applied_types, byte_search, insn_search, const_search, grep,
                          patches (rw), patch_preview

@@ -142,7 +142,7 @@ Per-address tables (`blocks`, `pseudocode`, `value_origin`, `bytes`, ...) give n
 | Memory | `segments`, `strings`, `bytes` (`WHERE start_addr = ? AND n = ?`) |
 | Symbols & resources | `names` (rw), `symbols`, `entries`, `exports`, `imports`, `pe_resources`, `comments` (rw), `bookmarks` (rw), `signatures` |
 | Code, CFG & graph | `funcs` (rw, insertable), `blocks`, `cfg_edges`, `dominators`, `post_dominators`, `loops`, `disasm_loops`, `scc`, `disasm_calls`, `switch_tables`, `instructions`, `instruction_operands`, `xrefs`, `data_refs`, `call_graph`, `shortest_path` |
-| Decompiler | `ir`, `ssa`, `ssa_phis`, `hir`, `hir_calls`, `hir_call_args`, `pseudocode`, `decomp_lvars` (rw), `decomp_diagnostics`, `func_summaries` |
+| Decompiler | `ir`, `ssa`, `ssa_phis`, `hir`, `hir_calls`, `hir_call_args`, `pseudocode`, `decomp_lvars` (rw), `decomp_diagnostics`, `decomp_partial_reasons`, `func_summaries` |
 | Types & patching | `types` (rw), `types_members`, `types_enum_values`, `types_func_args`, `applied_types`, `patches` (rw), `patch_preview` |
 | Search | `byte_search`, `insn_search`, `const_search`, `grep` |
 | Dataflow, OO & diff | `caller_args`, `value_origin`, `value_uses`, `emulation`, `cpp_classes`, `cpp_bases`, `cpp_vtables`, `cpp_vtable_slots`, `objc_classes`, `objc_methods`, `swift_types`, `go_funcs`, `macho_fixups`, `diff_funcs` |
@@ -170,9 +170,9 @@ Usage:
   zwordsql --connect <host:port> [-q <sql>] [-f <file>]
 
 Options:
-  -s <file>                    Binary to analyze (PE, ELF, Mach-O, firmware, etc.)
+  -s <file>                    Binary to analyze (PE, ELF, Mach-O, firmware, GBA, Vita, Wii U, etc.)
   --image <sel>                Select embedded image: slice:N, fileset:N, dyld:N
-                               or a firmware view: firmware[:arch=,base=,entry=,vectors,abi=,child=]
+                               or a firmware view: firmware[:arch=,base=,entry=,map=,code=,vectors,abi=,child=]
   --diff <old_binary>          Attach an older build to populate diff_funcs
   --store <dir>                Zword artifact store directory (default: .zword-store)
   --sweep [N]                  Sweep N candidates (default 1024) before querying

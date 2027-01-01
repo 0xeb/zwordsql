@@ -94,9 +94,9 @@ Usage:\n\
   zwordsql -s <binary> [-q <sql>] [-f <file>] [-i] [--http [port]]\n\
   zwordsql --connect <host:port> [-q <sql>] [-f <file>]\n\n\
 Options:\n\
-  -s <file>                    Binary to analyze (PE, ELF, Mach-O, firmware, etc.)\n\
+  -s <file>                    Binary to analyze (PE, ELF, Mach-O, firmware, GBA, Vita, Wii U, etc.)\n\
   --image <sel>                Select embedded image: slice:N, fileset:N, dyld:N\n\
-                               or a firmware view: firmware[:arch=,base=,entry=,vectors,abi=,child=]\n\
+                               or a firmware view: firmware[:arch=,base=,entry=,map=,code=,vectors,abi=,child=]\n\
   --diff <old_binary>          Attach an older build to populate diff_funcs\n\
   --store <dir>                Zword artifact store directory (default: .zword-store)\n\
   --sweep [N]                  Sweep N candidates (default 1024) before querying\n\

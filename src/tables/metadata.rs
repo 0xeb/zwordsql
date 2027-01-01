@@ -9,11 +9,14 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use libxsql::runtime_settings::{RuntimeSettingsCore, define_runtime_settings_table};
-use libxsql::{ColumnType, Database, SqlCapability, cached_table, define_sql_capabilities};
+use libxsql::{
+    ColumnType, Database, SqlCapability, cached_table, define_sql_capabilities, set_vtab_error,
+};
 use zword::annotations;
 use zword::onecall;
 
 use crate::context::ZwordContext;
+use crate::tables::read_failure;
 
 #[derive(Clone)]
 struct MetaRow {
@@ -204,7 +207,7 @@ pub fn register(
         cap(
             "ir_ssa_hir",
             true,
-            "full ir, ssa, ssa_phis, hir, hir_calls, hir_call_args, func_summaries, decomp_diagnostics",
+            "full ir, ssa, ssa_phis, hir, hir_calls, hir_call_args, func_summaries, decomp_diagnostics, decomp_partial_reasons",
         ),
         cap(
             "offline_store",
@@ -239,17 +242,24 @@ pub fn register(
         .cache_builder({
             let c = Rc::clone(&ctx);
             move |cache| {
-                if let Ok(strs) = c.ensure_strings() {
-                    for s in strs.iter() {
-                        let (score, reason) = score_text_risk(&s.text);
-                        if score > 0 {
-                            cache.push(UntrustedTextRow {
-                                source_table: "strings".to_owned(),
-                                addr: s.address.unwrap_or(0) as i64,
-                                risk_score: score,
-                                reason,
-                                text: s.text.clone(),
-                            });
+                match c.ensure_strings() {
+                    Ok(strs) => {
+                        for s in strs.iter() {
+                            let (score, reason) = score_text_risk(&s.text);
+                            if score > 0 {
+                                cache.push(UntrustedTextRow {
+                                    source_table: "strings".to_owned(),
+                                    addr: s.address.unwrap_or(0) as i64,
+                                    risk_score: score,
+                                    reason,
+                                    text: s.text.clone(),
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(message) = read_failure(&e) {
+                            set_vtab_error(message);
                         }
                     }
                 }

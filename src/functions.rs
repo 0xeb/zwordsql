@@ -15,7 +15,7 @@ use zword::libsig::{self, ApplyOptions};
 use zword::onecall::{self, Subject};
 use zword::patch::tools as patch_tools;
 use zword::quick_refs::ReferenceSource;
-use zword::types::tools::{self as type_tools, Apply as TypeApply, Budgets as TypeBudgets};
+use zword::types::tools::{self as type_tools, Apply as TypeApply};
 
 use crate::context::{NothingAt, ZwordContext, zword_refusal};
 use crate::tables::metadata::score_text_risk;
@@ -384,9 +384,7 @@ pub fn register_all(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
                 };
                 if answer_result(
                     fctx,
-                    c.write_with_session(|s| {
-                        type_tools::apply(s, &req, &writer, TypeBudgets::cli())
-                    }),
+                    c.write_with_session(|s| type_tools::apply(s, &req, &writer)),
                 ) {
                     fctx.invalidate_cached_tables();
                 }

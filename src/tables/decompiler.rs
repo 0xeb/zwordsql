@@ -107,6 +107,92 @@ struct DecompDiagRow {
 }
 
 #[derive(Clone)]
+struct PartialReasonRow {
+    func_addr: i64,
+    part: String,
+    rank: i64,
+    reason: String,
+    code: Option<String>,
+    count: i64,
+    addr: Option<i64>,
+    detail: Option<String>,
+    kinds_total: i64,
+}
+
+fn hex_address(value: &serde_json::Value) -> Option<i64> {
+    let text = value.as_str()?.strip_prefix("0x")?;
+    u64::from_str_radix(text, 16).ok().map(|a| a as i64)
+}
+
+fn partial_reason_rows(func_addr: u64, reasons: &serde_json::Value) -> Vec<PartialReasonRow> {
+    use serde_json::Value;
+    let mut rows = Vec::new();
+    let mut add_part = |part: &str, items: &[Value], kinds_total: Option<i64>| {
+        let total = kinds_total.unwrap_or(items.len() as i64);
+        for (index, item) in items.iter().enumerate() {
+            let (reason, code, count, addr, detail) = match item {
+                Value::String(text) => (text.clone(), None, 1, None, None),
+                Value::Object(o) => {
+                    let value = ["paths", "not_shown", "return", "part_of"]
+                        .iter()
+                        .find_map(|key| o.get(*key));
+                    (
+                        o.get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        o.get("code").and_then(Value::as_str).map(str::to_owned),
+                        o.get("count")
+                            .and_then(Value::as_i64)
+                            .or_else(|| value.and_then(Value::as_i64))
+                            .unwrap_or(1),
+                        o.get("at")
+                            .and_then(hex_address)
+                            .or_else(|| value.and_then(hex_address)),
+                        o.get("why").and_then(Value::as_str).map(str::to_owned),
+                    )
+                }
+                _ => continue,
+            };
+            rows.push(PartialReasonRow {
+                func_addr: func_addr as i64,
+                part: part.to_owned(),
+                rank: index as i64 + 1,
+                reason,
+                code,
+                count,
+                addr,
+                detail,
+                kinds_total: total,
+            });
+        }
+    };
+    match reasons {
+        Value::Array(items) => add_part("types", items, None),
+        Value::Object(parts) => {
+            for (part, value) in parts {
+                match value {
+                    Value::Array(items) => add_part(part, items, None),
+                    Value::Object(o) => {
+                        let total = o
+                            .get("reasons_shown")
+                            .and_then(Value::as_str)
+                            .and_then(|shown| shown.rsplit(" of ").next())
+                            .and_then(|n| n.parse().ok());
+                        if let Some(Value::Array(items)) = o.get("reasons") {
+                            add_part(part, items, total);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    rows
+}
+
+#[derive(Clone)]
 struct FuncSummaryRow {
     func_addr: i64,
     name: String,
@@ -1042,6 +1128,51 @@ pub fn register(db: &mut Database, ctx: Rc<ZwordContext>) -> Result<()> {
         )
         .build()?;
     db.register_and_create_generator_table(&diag_def)?;
+
+    let reasons_def = generator_table::<PartialReasonRow>("decomp_partial_reasons")
+        .estimate_rows(|| 1_000_000)
+        .generator(|| {
+            Box::new(VecGen::<PartialReasonRow>::empty(|_, i| i as i64 + 1))
+                as Box<dyn Generator<PartialReasonRow>>
+        })
+        .full_scan_error("decomp_partial_reasons requires WHERE func_addr = <addr>")
+        .column_i64("func_addr", |r| r.func_addr)
+        .column_text("part", |r| r.part.clone())
+        .column_i64("rank", |r| r.rank)
+        .column_text("reason", |r| r.reason.clone())
+        .column("code", ColumnType::Text, |ctx, r| match &r.code {
+            Some(code) => ctx.result_text(code),
+            None => ctx.result_null(),
+        })
+        .column_i64("count", |r| r.count)
+        .column("addr", ColumnType::Integer, |ctx, r| match r.addr {
+            Some(addr) => ctx.result_i64(addr),
+            None => ctx.result_null(),
+        })
+        .column("detail", ColumnType::Text, |ctx, r| match &r.detail {
+            Some(detail) => ctx.result_text(detail),
+            None => ctx.result_null(),
+        })
+        .column_i64("kinds_total", |r| r.kinds_total)
+        .parametric_filter(
+            ["func_addr"],
+            {
+                let c = Rc::clone(&ctx);
+                move |args| {
+                    let func_addr = args[0].as_i64() as u64;
+                    let (rows, failure) = match c.partial_reasons(func_addr) {
+                        Ok(reasons) => (partial_reason_rows(func_addr, &reasons), None),
+                        Err(e) => (Vec::new(), read_failure(&e)),
+                    };
+                    Box::new(VecGen::new(rows, |_, i| i as i64 + 1).or_fail(failure))
+                        as Box<dyn Generator<PartialReasonRow>>
+                }
+            },
+            50.0,
+            8.0,
+        )
+        .build()?;
+    db.register_and_create_generator_table(&reasons_def)?;
 
     let sum_def = generator_table::<FuncSummaryRow>("func_summaries")
         .estimate_rows(|| 1_000_000)
